@@ -52,6 +52,7 @@ scalar = ["data/*.yaml", "data/rules/*.yaml", "data/iocs/*.yaml", "web/static/*"
 testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "linux: requires Linux (systemd-creds, unix sockets, SO_PEERCRED)",
     "prod_probe: runs read-only against a real NetScaler; never in CI",
