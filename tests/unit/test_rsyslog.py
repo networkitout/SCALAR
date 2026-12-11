@@ -21,3 +21,17 @@ def test_nftables_allows_only_inventory() -> None:
     nft = nftables_conf(load_config(EXAMPLE))
     assert "elements = { 10.0.0.10, 10.0.0.11 }" in nft
     assert "tcp dport 514 drop" in nft and "udp dport 514 drop" in nft
+
+
+def test_quarantine_limit_adds_size_rotation() -> None:
+    cfg = load_config(EXAMPLE)
+    conf = rsyslog_conf(cfg, quarantine_limit="50m")
+    assert 'rotation.sizeLimit="50m"' in conf
+    assert 'rotation.sizeLimitCommand="/usr/local/bin/scalar-rotate-quarantine"' in conf
+    assert conf.count("{") == conf.count("}")
+
+
+def test_quarantine_limit_absent_keeps_native_output() -> None:
+    cfg = load_config(EXAMPLE)
+    assert rsyslog_conf(cfg) == rsyslog_conf(cfg, quarantine_limit=None)
+    assert "rotation.sizeLimit" not in rsyslog_conf(cfg)

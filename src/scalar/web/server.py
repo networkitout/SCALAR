@@ -57,7 +57,23 @@ def _stamp(path: Path) -> tuple[int, int]:
         return 0, 0
 
 
-def serve(config_path: Path) -> None:
+def container_bind_host(cfg: Config) -> str:
+    """Docker: listen on every interface of the container's own network namespace.
+
+    Only for the default loopback-only dashboard, which compose publishes on the host's
+    127.0.0.1; any other access mode must be configured on the host side (reverse proxy).
+    """
+    if cfg.web.allow_http or cfg.web.public_url:
+        raise ValueError("web serve --container supports only the loopback dashboard; "
+                         "unset web.allow_http/web.public_url and put an HTTPS reverse proxy "
+                         "in front of the published 127.0.0.1 port instead")
+    if not ipaddress.ip_address(cfg.web.host).is_loopback:
+        raise ValueError("web serve --container needs web.host to be a loopback address; "
+                         "the compose port publish on 127.0.0.1 is the access boundary")
+    return "0.0.0.0"  # noqa: S104 - container netns only; published on host loopback
+
+
+def serve(config_path: Path, *, container: bool = False) -> None:
     async def run() -> None:
         previous: Config | None = None
         auth_store: AuthStore | None = None
@@ -78,7 +94,7 @@ def serve(config_path: Path) -> None:
             server = uvicorn.Server(
                 uvicorn.Config(
                     app,
-                    host=cfg.web.host,
+                    host=container_bind_host(cfg) if container else cfg.web.host,
                     port=cfg.web.port,
                     access_log=False,
                     proxy_headers=True,

@@ -871,3 +871,28 @@ def test_user_file_changes_apply_despite_caching(tmp_path: Path) -> None:
 def test_unauthenticated_status_hides_version(web) -> None:  # type: ignore[no-untyped-def]
     client, _cfg, _database = web
     assert "version" not in client.get("/api/auth").json()
+
+
+# ---- web serve --container ------------------------------------------------------------------
+
+
+def test_container_bind_loopback_config() -> None:
+    from scalar.web.server import container_bind_host
+
+    assert container_bind_host(Config()) == "0.0.0.0"
+
+
+def test_container_bind_refuses_non_loopback() -> None:
+    from scalar.web.server import container_bind_host
+
+    cfg = Config.model_validate({"web": {"host": "192.0.2.50", "allow_http": True}})
+    with pytest.raises(ValueError, match="loopback"):
+        container_bind_host(cfg)
+
+
+def test_container_bind_refuses_allow_http() -> None:
+    from scalar.web.server import container_bind_host
+
+    cfg = Config.model_validate({"web": {"allow_http": True}})
+    with pytest.raises(ValueError, match="allow_http"):
+        container_bind_host(cfg)

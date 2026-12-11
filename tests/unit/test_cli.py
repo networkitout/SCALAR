@@ -423,3 +423,45 @@ def test_health_missing(tmp_path: Path) -> None:
     cfg = _health_cfg(tmp_path)
     r = runner.invoke(cli.app, ["--config", str(cfg), "health"])
     assert r.exit_code == 1 and "status" in r.output
+
+
+# ---- Docker: egress rules, rsyslog quarantine cap, host-only commands -----------------------
+
+
+def test_docker_egress_rules(cfg_path: Path) -> None:
+    from scalar.appliance import docker_egress_rules
+    from scalar.config import load_config
+
+    rules = docker_egress_rules(load_config(cfg_path), "172.31.250.0/24").splitlines()
+    active = [line for line in rules if line.startswith("-A DOCKER-USER")]
+    assert "ESTABLISHED,RELATED" in active[0]
+    assert active[-1] == "-A DOCKER-USER -s 172.31.250.0/24 -j DROP"
+    assert "-A DOCKER-USER -s 172.31.250.0/24 -d 10.0.0.10/32 -p tcp --dport 443 -j RETURN" in active
+    assert "-A DOCKER-USER -s 172.31.250.0/24 -d 10.0.0.11/32 -p tcp --dport 443 -j RETURN" in active
+    assert all("-s 172.31.250.0/24" in line for line in active)
+    assert any(line.startswith("#") and "SMTP" in line for line in rules)
+
+
+def test_allow_network_docker_no_root(cfg_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
+    monkeypatch.setenv("SCALAR_EGRESS_SUBNET", "172.31.99.0/24")
+    r = runner.invoke(cli.app, ["--config", str(cfg_path), "device", "allow-network", "--docker"])
+    assert r.exit_code == 0, r.output
+    assert "-A DOCKER-USER -s 172.31.99.0/24 -j DROP" in r.output
+
+
+def test_host_commands_refuse_in_docker(cfg_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+    monkeypatch.setenv("SCALAR_VAULT_KEY_FILE", str(cfg_path.parent / "key"))
+    r = runner.invoke(cli.app, ["--config", str(cfg_path), "device", "allow-network"])
+    assert r.exit_code == 1 and "Docker" in r.output
+    r = runner.invoke(cli.app, ["--config", str(cfg_path), "web", "allow-http", "--host",
+                                "192.0.2.50", "--allow-network", "198.51.100.5/32"])
+    assert r.exit_code == 1 and "Docker" in r.output
+
+
+def test_rsyslog_config_quarantine_limit(cfg_path: Path) -> None:
+    r = runner.invoke(cli.app, ["--config", str(cfg_path), "rsyslog-config",
+                                "--quarantine-limit", "50m"])
+    assert r.exit_code == 0, r.output
+    assert 'rotation.sizeLimit="50m"' in r.output

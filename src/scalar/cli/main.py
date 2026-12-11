@@ -13,6 +13,7 @@ import gzip
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import uuid
@@ -156,13 +157,24 @@ def web_user_set(username: str,
 
 
 @web_app.command("serve")
-def web_serve() -> None:
+def web_serve(
+    container: Annotated[bool, typer.Option(
+        "--container", help="Docker: listen on all container interfaces; compose publishes "
+                            "the port on the host's 127.0.0.1 only")] = False,
+) -> None:
     """Serve the dashboard with configured HTTPS or explicitly enabled internal HTTP access."""
     from scalar.web.server import serve
 
     cfg = _cfg()
     typer.echo(f"Dashboard: {cfg.web.public_url or f'http://{cfg.web.host}:{cfg.web.port}'}")
-    serve(_state["config_path"])
+    if container:
+        try:
+            from scalar.web.server import container_bind_host
+
+            container_bind_host(cfg)
+        except ValueError as exc:
+            _fail(str(exc))
+    serve(_state["config_path"], container=container)
 
 
 @web_app.command("allow-http")
@@ -179,6 +191,8 @@ def web_allow_http(
 
     from scalar.web.server import configure_http
 
+    _refuse_in_docker("web allow-http", "put an HTTPS reverse proxy in front of the "
+                      "published 127.0.0.1 port")
     if os.geteuid() != 0:
         _fail("run this host-configuration command with sudo")
     try:
@@ -444,6 +458,16 @@ def bootstrap(
     typer.echo(f"Escrow file: {escrow_out}  <-- store it offline, then delete it here")
 
 
+DEFAULT_EGRESS_SUBNET = "172.31.250.0/24"
+
+
+def _refuse_in_docker(command: str, instead: str) -> None:
+    """Commands that edit systemd units cannot work in the Docker deployment."""
+    if key_file_path() is not None:
+        _fail(f"{command} is not available in the Docker deployment; {instead} "
+              "(see README, \"Quick start: Docker\")")
+
+
 def _sealed_key_path(cfg: Config) -> Path:
     """Where the vault key lives: the Docker key file, or the systemd-creds credential."""
     return key_file_path() or cfg.paths.sealed_vault_key
@@ -623,12 +647,27 @@ def device_allow_network(
     restart: Annotated[bool, typer.Option(
         "--restart", help="Reload systemd and restart monitoring")]
     = False,
+    docker: Annotated[bool, typer.Option(
+        "--docker", help="Print DOCKER-USER firewall rules for the Docker deployment instead")]
+    = False,
+    subnet: Annotated[str | None, typer.Option(
+        help="SCALAR's Docker egress subnet (default: $SCALAR_EGRESS_SUBNET or "
+             f"{DEFAULT_EGRESS_SUBNET})")] = None,
 ) -> None:
     """Allow configured ADC management IPs through the monitoring service's egress guard (root)."""
     import subprocess
 
-    from scalar.appliance import allow_appliance_network
+    from scalar.appliance import allow_appliance_network, docker_egress_rules
 
+    if docker:
+        try:
+            typer.echo(docker_egress_rules(
+                _cfg(), subnet or os.environ.get("SCALAR_EGRESS_SUBNET") or DEFAULT_EGRESS_SUBNET),
+                nl=False)
+        except ValueError as exc:
+            _fail(str(exc))
+        return
+    _refuse_in_docker("device allow-network", "use `device allow-network --docker`")
     if os.geteuid() != 0:
         _fail("run this host-configuration command with sudo")
     try:
@@ -864,10 +903,16 @@ def snippets(device: str, server_ip: Annotated[str, typer.Option(
 @app.command("rsyslog-config")
 def rsyslog_config(port: Annotated[int, typer.Option()] = 514,
                    nft: Annotated[bool, typer.Option("--nft", help="Print nftables rules")]
-                   = False) -> None:
+                   = False,
+                   quarantine_limit: Annotated[str | None, typer.Option(
+                       help="Cap quarantine.log inside rsyslog, e.g. 50m (Docker image)")]
+                   = None) -> None:
     """Print the rsyslog drop-in (or nftables rules) for the configured devices."""
     cfg = _cfg()
-    typer.echo(nftables_conf(cfg, port) if nft else rsyslog_conf(cfg, port))
+    if quarantine_limit is not None and not re.fullmatch(r"[1-9][0-9]*[kmg]?", quarantine_limit):
+        _fail("--quarantine-limit must look like 50m")
+    typer.echo(nftables_conf(cfg, port) if nft
+               else rsyslog_conf(cfg, port, quarantine_limit=quarantine_limit))
 
 
 # ---- service, findings, history -------------------------------------------------------------
