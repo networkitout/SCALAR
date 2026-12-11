@@ -28,3 +28,7 @@ backups/
 *.log
 *.db
 *.sqlite*
+
+# Docker deployment data (config, escrow exports)
+docker-data/
+.superpowers/

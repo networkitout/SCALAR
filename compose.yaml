@@ -1,0 +1,175 @@
+# SCALAR on Docker (see README, "Quick start: Docker"). One-time setup is automatic:
+#   docker compose up -d --build
+# Data: named volumes, plus docker-data/config (config.yaml) and docker-data/export
+# (escrow files, vault backups) on the host. Threat model: docs/threat-model.md.
+name: scalar
+
+x-app: &app
+  image: scalar:local
+  build:
+    context: .
+    target: app
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  init: true
+
+x-config-rw: &config-rw
+  type: bind
+  source: ${SCALAR_CONFIG_DIR:-./docker-data/config}
+  target: /etc/scalar
+  bind: {create_host_path: true}
+
+x-config-ro: &config-ro
+  <<: *config-rw
+  read_only: true
+
+x-export: &export
+  type: bind
+  source: ${SCALAR_EXPORT_DIR:-./docker-data/export}
+  target: /export
+  bind: {create_host_path: true}
+
+services:
+  init:
+    <<: *app
+    user: "0:0"
+    entrypoint: ["/usr/local/bin/scalar-docker-init"]
+    command: []
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    network_mode: none
+    healthcheck: {disable: true}
+    restart: "no"
+    volumes:
+      - *config-rw
+      - *export
+      - state:/var/lib/scalar
+      - vault:/var/lib/scalar-vault
+      - key:/var/lib/scalar-key
+      - logs:/var/log/scalar
+      - run:/run/scalar
+      - db-secret:/run/scalar-db
+      - db-admin:/run/scalar-db-admin
+      - rsyslog-queue:/var/spool/rsyslog
+
+  db:
+    image: postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/scalar-db-admin/postgres_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - db-secret:/run/scalar-db:ro
+      - db-admin:/run/scalar-db-admin:ro
+      - type: bind
+        source: ./deploy/docker/initdb
+        target: /docker-entrypoint-initdb.d
+        read_only: true
+    networks: [backend]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      # TCP, so the check fails while the entrypoint's socket-only setup server runs.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "scalar", "-d", "scalar"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+    depends_on:
+      init: {condition: service_completed_successfully}
+
+  migrate:
+    <<: *app
+    command: ["--config", "/etc/scalar/config.yaml", "db", "init"]
+    healthcheck: {disable: true}
+    restart: "no"
+    networks: [backend]
+    volumes:
+      - *config-ro
+      - db-secret:/run/scalar-db:ro
+    depends_on:
+      db: {condition: service_healthy}
+
+  scalar:
+    <<: *app
+    environment:
+      SCALAR_EGRESS_SUBNET: ${SCALAR_EGRESS_SUBNET:-172.31.250.0/24}
+    stop_grace_period: 30s
+    restart: unless-stopped
+    networks: [backend, egress]
+    volumes:
+      - *config-rw
+      - *export
+      - state:/var/lib/scalar
+      - vault:/var/lib/scalar-vault
+      - key:/var/lib/scalar-key
+      - logs:/var/log/scalar
+      - run:/run/scalar
+      - db-secret:/run/scalar-db:ro
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+
+  web:
+    <<: *app
+    command: ["--config", "/etc/scalar/config.yaml", "web", "serve", "--container"]
+    stop_grace_period: 30s
+    restart: unless-stopped
+    ports: ["127.0.0.1:${SCALAR_WEB_PORT:-8080}:8080"]
+    networks: [backend, egress]
+    tmpfs:
+      - /tmp
+      - /var/lib/scalar/archive:ro,mode=0500   # hide the raw syslog archive from the web
+    volumes:
+      - *config-ro
+      - state:/var/lib/scalar:ro
+      - run:/run/scalar
+      - db-secret:/run/scalar-db:ro
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+
+  rsyslog:
+    image: scalar-rsyslog:local
+    build:
+      context: .
+      target: rsyslog
+    network_mode: host   # keeps the real NetScaler source IP (files are keyed by it)
+    environment:
+      SCALAR_QUARANTINE_LIMIT: 50m
+    read_only: true
+    tmpfs: [/tmp, /etc/rsyslog.d]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    volumes:
+      - *config-ro
+      - logs:/var/log/scalar
+      - rsyslog-queue:/var/spool/rsyslog
+    depends_on:
+      init: {condition: service_completed_successfully}
+
+networks:
+  backend:
+    internal: true
+  egress:
+    ipam:
+      config:
+        - subnet: ${SCALAR_EGRESS_SUBNET:-172.31.250.0/24}
+
+volumes:
+  state:
+  vault:
+  key:
+  logs:
+  run:
+  db-secret:
+  db-admin:
+  pgdata:
+  rsyslog-queue:
