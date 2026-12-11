@@ -8,14 +8,15 @@ One image (`Dockerfile`, Python 3.12, hash-pinned dependencies, uid 10001) and a
 `compose.yaml` with `init`, `db` (PostgreSQL 16), `migrate`, `scalar`, `web` and `rsyslog`
 services. See README, "Quick start: Docker", and the new "Docker deployment" section of
 `docs/threat-model.md`: the vault key is stored unsealed in a volume only the daemon mounts,
-and egress is unrestricted until the printed `DOCKER-USER` rules are applied.
+and egress is unrestricted until the script from `device allow-network --docker` is run.
 
 - `SCALAR_VAULT_KEY_FILE`: keep the vault key in a file (0600) instead of systemd-creds;
   `bootstrap`, `vault restore` and `vault rekey` write it.
 - `SCALAR_DB_PASSWORD_FILE`: database password from a file, registered for redaction.
 - `SCALAR_WATCHDOG_SEC`: outside systemd, the daemon exits after an event-loop stall.
 - New `scalar health` (status freshness for container health checks),
-  `web serve --container`, `device allow-network --docker`,
+  `web serve --container` (HTTPS reverse proxy via `web.public_url`),
+  `device allow-network --docker` (egress firewall script),
   `rsyslog-config --quarantine-limit`.
 - `install.sh` points Ubuntu 22.04 hosts to the Docker quick start.
 

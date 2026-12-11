@@ -453,16 +453,22 @@ as the service user; no `sudo` inside the container.
    sudo docker compose restart scalar rsyslog
    ```
 5. **Firewall.** rsyslog listens on the host's TCP 514. Install the nftables rules that
-   allow it only from inventory addresses, and restrict SCALAR's outbound traffic, which
-   Docker does not limit by default (see the threat model). Both commands only print rules:
-   review them, then load and persist them in your host firewall configuration:
+   allow it only from inventory addresses (print them, review, then add them to your host
+   firewall configuration):
    ```bash
    sudo docker compose exec scalar scalar rsyslog-config --nft
-   sudo docker compose exec scalar scalar device allow-network --docker
    ```
-   The second prints `DOCKER-USER` rules for SCALAR's egress network
-   (`SCALAR_EGRESS_SUBNET`, default `172.31.250.0/24`): appliance NITRO ports are allowed;
-   fill in your SMTP relay, SIEM and webhook addresses before loading them.
+   Docker does not limit SCALAR's outbound traffic (see the threat model). Generate the
+   egress script, fill in your SMTP relay, SIEM and webhook addresses, and run it as root:
+   ```bash
+   sudo docker compose exec -T scalar scalar device allow-network --docker > scalar-egress.sh
+   sudo sh scalar-egress.sh
+   ```
+   It puts its rules in a `SCALAR-EGRESS` chain jumped to from the top of `DOCKER-USER` for
+   SCALAR's egress network (`SCALAR_EGRESS_SUBNET`, default `172.31.250.0/24`), so it works
+   on every Docker version and is safe to re-run. Docker recreates `DOCKER-USER` when it
+   starts: re-run the script after every Docker restart or reboot, for example from a
+   systemd unit with `After=docker.service`.
 6. **Verify:**
    ```bash
    sudo docker compose ps
@@ -476,8 +482,11 @@ as the service user; no `sudo` inside the container.
    ```bash
    sudo docker compose exec scalar scalar web user-set admin
    ```
-   `web allow-http` is not available in Docker; for network access, put an HTTPS reverse
-   proxy in front of the published loopback port and set `web.public_url`.
+   `web allow-http` is not available in Docker. For network access, run an HTTPS reverse
+   proxy on the host in front of `127.0.0.1:8080`, set `web.public_url` to its HTTPS
+   address and add its host name to `web.allowed_hosts`, then
+   `sudo docker compose restart web`. The dashboard honours `X-Forwarded-*` headers only
+   from the host side (the egress network's gateway).
 
 Supervision: every service restarts unless you stop it. `scalar` and `web` have health
 checks (`scalar health` checks that the daemon wrote its status in the last minute), and
@@ -497,7 +506,8 @@ Backups: back up the `scalar_vault` volume together with an escrow file or a
 in that volume decrypts the vault on any host. Also back up `docker-data/config`,
 `scalar_state` (config history, archive) and `scalar_pgdata` (or `pg_dump`). Moving from a
 native install: `sudo scalar vault backup /root/vault.backup` on the old host, copy the
-file to `docker-data/export/`, then run
+file into place readable by the container user
+(`sudo install -o 10001 -g 10001 -m 0600 vault.backup docker-data/export/`), then run
 `sudo docker compose exec scalar scalar vault restore /export/vault.backup` instead of
 step 2 (bootstrap), and delete the copy in `docker-data/export/`.
 

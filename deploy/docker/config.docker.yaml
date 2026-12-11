@@ -26,7 +26,8 @@ web:
   session_hours: 8
   # public_url: https://scalar.example.internal
   # Docker publishes the dashboard on the host's 127.0.0.1 only. Keep host 127.0.0.1 and
-  # allow_http false; for network access put an HTTPS reverse proxy in front of it.
+  # allow_http false; for network access run an HTTPS reverse proxy on the host in front
+  # of it and set public_url (plus its host name in allowed_hosts).
 
 defaults:
   nitro_credential: local:sc_nitro     # least-privilege NITRO account (scalar_ro cmdPolicy)

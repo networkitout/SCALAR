@@ -885,7 +885,9 @@ def test_container_bind_loopback_config() -> None:
 def test_container_bind_refuses_non_loopback() -> None:
     from scalar.web.server import container_bind_host
 
-    cfg = Config.model_validate({"web": {"host": "192.0.2.50", "allow_http": True}})
+    cfg = Config.model_validate({"web": {"host": "192.0.2.50",
+                                         "public_url": "https://scalar.example.internal",
+                                         "allowed_hosts": ["scalar.example.internal"]}})
     with pytest.raises(ValueError, match="loopback"):
         container_bind_host(cfg)
 
@@ -896,3 +898,22 @@ def test_container_bind_refuses_allow_http() -> None:
     cfg = Config.model_validate({"web": {"allow_http": True}})
     with pytest.raises(ValueError, match="allow_http"):
         container_bind_host(cfg)
+
+
+def test_container_bind_allows_https_public_url() -> None:
+    from scalar.web.server import container_bind_host
+
+    cfg = Config.model_validate({"web": {"public_url": "https://scalar.example.internal",
+                                         "allowed_hosts": ["scalar.example.internal"]}})
+    assert container_bind_host(cfg) == "0.0.0.0"
+
+
+def test_container_forwarded_ips_trust_egress_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A host reverse proxy reaches the published port through the egress network's gateway,
+    # so X-Forwarded-Proto from there must be honoured or HTTPS origin checks fail.
+    from scalar.web.server import container_forwarded_ips
+
+    monkeypatch.setenv("SCALAR_EGRESS_SUBNET", "172.31.99.0/24")
+    assert container_forwarded_ips() == "127.0.0.1,::1,172.31.99.1"
+    monkeypatch.delenv("SCALAR_EGRESS_SUBNET")
+    assert container_forwarded_ips() == "127.0.0.1,::1,172.31.250.1"

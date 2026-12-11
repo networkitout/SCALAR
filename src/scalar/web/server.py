@@ -7,13 +7,14 @@ import contextlib
 import ipaddress
 import json
 import logging
+import os
 from collections.abc import Callable
 from pathlib import Path
 
 import uvicorn
 import yaml
 
-from scalar.config import Config, load_config
+from scalar.config import DEFAULT_EGRESS_SUBNET, EGRESS_SUBNET_ENV, Config, load_config
 from scalar.secrets.vault import atomic_write
 from scalar.web.app import create_app
 from scalar.web.auth import AuthStore
@@ -60,17 +61,29 @@ def _stamp(path: Path) -> tuple[int, int]:
 def container_bind_host(cfg: Config) -> str:
     """Docker: listen on every interface of the container's own network namespace.
 
-    Only for the default loopback-only dashboard, which compose publishes on the host's
-    127.0.0.1; any other access mode must be configured on the host side (reverse proxy).
+    The compose port publish on the host's 127.0.0.1 is the access boundary; network access
+    goes through an HTTPS reverse proxy on the host (``web.public_url``). Internal HTTP
+    (``allow_http``) depends on systemd's client allowlist and is refused.
     """
-    if cfg.web.allow_http or cfg.web.public_url:
-        raise ValueError("web serve --container supports only the loopback dashboard; "
-                         "unset web.allow_http/web.public_url and put an HTTPS reverse proxy "
-                         "in front of the published 127.0.0.1 port instead")
+    if cfg.web.allow_http:
+        raise ValueError("web serve --container does not support web.allow_http; put an "
+                         "HTTPS reverse proxy in front of the published 127.0.0.1 port and "
+                         "set web.public_url instead")
     if not ipaddress.ip_address(cfg.web.host).is_loopback:
         raise ValueError("web serve --container needs web.host to be a loopback address; "
                          "the compose port publish on 127.0.0.1 is the access boundary")
     return "0.0.0.0"  # noqa: S104 - container netns only; published on host loopback
+
+
+def container_forwarded_ips() -> str:
+    """Proxy addresses whose X-Forwarded-* headers are honoured inside the container.
+
+    Host-side clients, including a reverse proxy on the host, reach the published port from
+    the egress network's gateway (its first address), not from 127.0.0.1.
+    """
+    subnet = ipaddress.ip_network(os.environ.get(EGRESS_SUBNET_ENV) or DEFAULT_EGRESS_SUBNET,
+                                  strict=False)
+    return f"127.0.0.1,::1,{next(subnet.hosts())}"
 
 
 def serve(config_path: Path, *, container: bool = False) -> None:
@@ -98,7 +111,8 @@ def serve(config_path: Path, *, container: bool = False) -> None:
                     port=cfg.web.port,
                     access_log=False,
                     proxy_headers=True,
-                    forwarded_allow_ips="127.0.0.1,::1",
+                    forwarded_allow_ips=(container_forwarded_ips() if container
+                                         else "127.0.0.1,::1"),
                 )
             )
             reload_requested = False

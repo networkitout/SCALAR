@@ -23,6 +23,9 @@ from scalar.secrets.base import CredentialError
 from scalar.secrets.resolver import CredentialRef
 
 DEFAULT_CONFIG_PATH = Path("/etc/scalar/config.yaml")
+# Docker deployment: the bridge network SCALAR's daemon and dashboard use (compose.yaml).
+EGRESS_SUBNET_ENV = "SCALAR_EGRESS_SUBNET"
+DEFAULT_EGRESS_SUBNET = "172.31.250.0/24"
 
 
 class _Strict(BaseModel):

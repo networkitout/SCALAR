@@ -108,3 +108,25 @@ def test_rsyslog_umask_lets_daemon_prune_sources() -> None:
     # the generated dirCreateMode 0770: rsyslog's default umask 022 would strip group write.
     conf = (ROOT / "deploy" / "docker" / "rsyslog.conf").read_text()
     assert "$Umask 0007" in conf
+
+
+def test_rsyslog_can_read_config(compose: dict[str, Any]) -> None:
+    # The generator runs as root without CAP_DAC_OVERRIDE, so it needs group scalar (10001)
+    # to read /etc/scalar (0750) and config.yaml (0640), both owned by 10001.
+    rsyslog = compose["services"]["rsyslog"]
+    assert "10001" in [str(g) for g in rsyslog.get("group_add", [])]
+    assert "DAC_OVERRIDE" not in rsyslog["cap_add"]
+
+
+def test_web_healthcheck_does_not_follow_https_redirect(compose: dict[str, Any]) -> None:
+    # With web.public_url set, "/" answers 307 to the public HTTPS URL, which the container
+    # cannot resolve; the check must accept any non-5xx answer without following it.
+    import subprocess
+    import sys
+
+    test = compose["services"]["web"]["healthcheck"]["test"]
+    assert test[:3] == ["CMD", "python", "-c"]
+    code = test[3]
+    assert "urlopen" not in code and "http.client" in code
+    probe = code.replace("127.0.0.1", "127.0.0.1").replace("8080", "1")  # closed port
+    assert subprocess.run([sys.executable, "-c", probe], capture_output=True).returncode != 0

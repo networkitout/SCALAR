@@ -429,17 +429,26 @@ def test_health_missing(tmp_path: Path) -> None:
 
 
 def test_docker_egress_rules(cfg_path: Path) -> None:
+    # A script, not iptables-restore input: Docker <= 27 ends DOCKER-USER with "-j RETURN",
+    # so appended rules never match. Rules live in their own chain, jumped to from the top
+    # of DOCKER-USER, and re-running the script replaces them instead of duplicating them.
     from scalar.appliance import docker_egress_rules
     from scalar.config import load_config
 
-    rules = docker_egress_rules(load_config(cfg_path), "172.31.250.0/24").splitlines()
-    active = [line for line in rules if line.startswith("-A DOCKER-USER")]
-    assert "ESTABLISHED,RELATED" in active[0]
-    assert active[-1] == "-A DOCKER-USER -s 172.31.250.0/24 -j DROP"
-    assert "-A DOCKER-USER -s 172.31.250.0/24 -d 10.0.0.10/32 -p tcp --dport 443 -j RETURN" in active
-    assert "-A DOCKER-USER -s 172.31.250.0/24 -d 10.0.0.11/32 -p tcp --dport 443 -j RETURN" in active
-    assert all("-s 172.31.250.0/24" in line for line in active)
-    assert any(line.startswith("#") and "SMTP" in line for line in rules)
+    script = docker_egress_rules(load_config(cfg_path), "172.31.250.0/24")
+    lines = [line for line in script.splitlines() if line and not line.startswith("#")]
+    assert script.startswith("#!/bin/sh\n")
+    assert "set -eu" in lines
+    assert "iptables -N SCALAR-EGRESS 2>/dev/null || iptables -F SCALAR-EGRESS" in lines
+    chain = [line for line in lines if line.startswith("iptables -A SCALAR-EGRESS")]
+    assert "ESTABLISHED,RELATED" in chain[0]
+    assert chain[-1] == "iptables -A SCALAR-EGRESS -j DROP"
+    assert "iptables -A SCALAR-EGRESS -d 10.0.0.10/32 -p tcp --dport 443 -j RETURN" in chain
+    assert "iptables -A SCALAR-EGRESS -d 10.0.0.11/32 -p tcp --dport 443 -j RETURN" in chain
+    assert lines[-1] == ("iptables -C DOCKER-USER -s 172.31.250.0/24 -j SCALAR-EGRESS 2>/dev/null"
+                         " || iptables -I DOCKER-USER 1 -s 172.31.250.0/24 -j SCALAR-EGRESS")
+    assert "-A DOCKER-USER" not in script
+    assert any("SMTP" in line for line in script.splitlines() if line.startswith("#"))
 
 
 def test_allow_network_docker_no_root(cfg_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -447,7 +456,7 @@ def test_allow_network_docker_no_root(cfg_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.setenv("SCALAR_EGRESS_SUBNET", "172.31.99.0/24")
     r = runner.invoke(cli.app, ["--config", str(cfg_path), "device", "allow-network", "--docker"])
     assert r.exit_code == 0, r.output
-    assert "-A DOCKER-USER -s 172.31.99.0/24 -j DROP" in r.output
+    assert "iptables -I DOCKER-USER 1 -s 172.31.99.0/24 -j SCALAR-EGRESS" in r.output
 
 
 def test_host_commands_refuse_in_docker(cfg_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -465,3 +474,57 @@ def test_rsyslog_config_quarantine_limit(cfg_path: Path) -> None:
                                 "--quarantine-limit", "50m"])
     assert r.exit_code == 0, r.output
     assert 'rotation.sizeLimit="50m"' in r.output
+
+
+# ---- rekey / bootstrap must never strand the vault ------------------------------------------
+
+
+def _bootstrapped(cfg_path: Path, docker_key: Path) -> bytes:
+    from scalar.secrets.key_file import read_key_file
+
+    r = runner.invoke(cli.app, ["--config", str(cfg_path), "bootstrap",
+                                "--escrow-out", str(cfg_path.parent / "escrow.json")])
+    assert r.exit_code == 0, r.output
+    return read_key_file(docker_key)
+
+
+def test_rekey_escrow_failure_keeps_old_vault(cfg_path: Path, docker_key: Path) -> None:
+    from scalar.secrets.key_file import read_key_file
+
+    old = _bootstrapped(cfg_path, docker_key)
+    bad = cfg_path.parent / "missing-dir" / "x" / "escrow2.json"
+    (cfg_path.parent / "missing-dir").write_text("a file, so mkdir under it fails")
+    r = runner.invoke(cli.app, ["--config", str(cfg_path), "vault", "rekey", str(bad)])
+    assert r.exit_code == 1
+    assert read_key_file(docker_key) == old
+    Vault.open(cfg_path.parent / "vault", old)
+
+
+def test_rekey_key_store_failure_keeps_old_vault(cfg_path: Path, docker_key: Path,
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    from scalar.secrets.key_file import KeyFileError, read_key_file
+
+    old = _bootstrapped(cfg_path, docker_key)
+
+    def full_disk(*args: object, **kwargs: object) -> None:
+        raise KeyFileError("No space left on device")
+
+    monkeypatch.setattr(cli, "write_key_file", full_disk)
+    escrow2 = cfg_path.parent / "escrow2.json"
+    r = runner.invoke(cli.app, ["--config", str(cfg_path), "vault", "rekey", str(escrow2)])
+    assert r.exit_code == 1 and "No space left" in r.output
+    assert read_key_file(docker_key) == old
+    Vault.open(cfg_path.parent / "vault", old)
+    assert not escrow2.exists()  # an escrow for a key that was never stored is useless
+
+
+def test_bootstrap_escrow_failure_leaves_nothing(cfg_path: Path, docker_key: Path) -> None:
+    (cfg_path.parent / "ro").write_text("a file, so mkdir under it fails")
+    r = runner.invoke(cli.app, ["--config", str(cfg_path), "bootstrap", "--escrow-out",
+                                str(cfg_path.parent / "ro" / "x" / "escrow.json")])
+    assert r.exit_code == 1 and "escrow" in r.output.lower()
+    assert not (cfg_path.parent / "vault").exists()
+    assert not docker_key.exists()
+    r = runner.invoke(cli.app, ["--config", str(cfg_path), "bootstrap", "--escrow-out",
+                                str(cfg_path.parent / "escrow.json")])
+    assert r.exit_code == 0, r.output

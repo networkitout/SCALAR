@@ -112,6 +112,8 @@ services:
   web:
     <<: *app
     command: ["--config", "/etc/scalar/config.yaml", "web", "serve", "--container"]
+    environment:
+      SCALAR_EGRESS_SUBNET: ${SCALAR_EGRESS_SUBNET:-172.31.250.0/24}
     stop_grace_period: 30s
     restart: unless-stopped
     ports: ["127.0.0.1:${SCALAR_WEB_PORT:-8080}:8080"]
@@ -125,8 +127,9 @@ services:
       - run:/run/scalar
       - db-secret:/run/scalar-db:ro
     healthcheck:
+      # Any non-5xx answer: with web.public_url set, "/" redirects to the HTTPS address.
       test: ["CMD", "python", "-c",
-             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/', timeout=5)"]
+             "import http.client as h, sys; c = h.HTTPConnection('127.0.0.1', 8080, timeout=5); c.request('GET', '/'); sys.exit(c.getresponse().status >= 500)"]
       interval: 30s
       timeout: 10s
       start_period: 30s
@@ -146,6 +149,9 @@ services:
     tmpfs: [/tmp, /etc/rsyslog.d]
     cap_drop: [ALL]
     cap_add: [NET_BIND_SERVICE, SETUID, SETGID, CHOWN]
+    # Root here has no DAC override: group scalar lets it read config.yaml (0640) and
+    # enter the log and spool directories before rsyslogd drops to syslog:scalar.
+    group_add: ["10001"]
     security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
     volumes:

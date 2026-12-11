@@ -11,7 +11,7 @@ install -d -o "$APP" -g "$APP" -m 0700 /var/lib/scalar /var/lib/scalar/archive \
     /var/lib/scalar-vault /var/lib/scalar-key /export
 install -d -o "$APP" -g "$APP" -m 0750 /run/scalar /var/log/scalar
 install -d -o "$SYSLOG" -g "$APP" -m 0770 /var/log/scalar/syslog
-install -d -o "$SYSLOG" -g "$APP" -m 0700 /var/spool/rsyslog
+install -d -o "$SYSLOG" -g "$APP" -m 0770 /var/spool/rsyslog
 install -d -o "$APP" -g "$APP" -m 0750 /etc/scalar
 
 if [ ! -e /etc/scalar/config.yaml ]; then

@@ -28,7 +28,14 @@ from sqlalchemy.exc import SQLAlchemyError
 from scalar import __version__
 from scalar.appliance import device_snippet
 from scalar.collect.features import detect_features
-from scalar.config import DEFAULT_CONFIG_PATH, Config, Device, load_config
+from scalar.config import (
+    DEFAULT_CONFIG_PATH,
+    DEFAULT_EGRESS_SUBNET,
+    EGRESS_SUBNET_ENV,
+    Config,
+    Device,
+    load_config,
+)
 from scalar.daemon.service import run_service
 from scalar.detect.config_diff import diff_configs, diff_lines
 from scalar.detect.config_forensics import analyze_config
@@ -450,15 +457,24 @@ def bootstrap(
         _fail(str(exc))
     key = generate_key()
     vault = Vault.create(cfg.paths.vault, key)
-    _store_key(cfg, key)
-    write_escrow(escrow_out, key, vault.key_id, passphrase)
+    # Escrow first, then the key: a failure at either step removes what was created, so a
+    # rerun starts clean instead of refusing over a vault whose key was never kept.
+    try:
+        write_escrow(escrow_out, key, vault.key_id, passphrase)
+    except OSError as exc:
+        cfg.paths.vault.unlink(missing_ok=True)
+        _fail(f"could not write the escrow file {escrow_out}: {exc.strerror or exc}; "
+              "nothing was created")
+    try:
+        _store_key(cfg, key)
+    except (CredentialError, OSError) as exc:
+        cfg.paths.vault.unlink(missing_ok=True)
+        escrow_out.unlink(missing_ok=True)
+        _fail(f"could not store the vault key: {exc}; nothing was created")
     _chown_service(cfg.paths.vault, service_user)
     typer.echo(f"Vault created at {cfg.paths.vault} (key id {vault.key_id})")
     typer.echo(f"Sealed key: {_sealed_key_path(cfg)}")
     typer.echo(f"Escrow file: {escrow_out}  <-- store it offline, then delete it here")
-
-
-DEFAULT_EGRESS_SUBNET = "172.31.250.0/24"
 
 
 def _refuse_in_docker(command: str, instead: str) -> None:
@@ -474,14 +490,12 @@ def _sealed_key_path(cfg: Config) -> Path:
 
 
 def _store_key(cfg: Config, key: bytes, *, replace: bool = False) -> None:
+    """Raises CredentialError/OSError; callers decide what to undo."""
     path = key_file_path()
-    try:
-        if path is not None:
-            write_key_file(key, path, replace=replace)
-        else:
-            seal_key(key, cfg.paths.sealed_vault_key)
-    except CredentialError as exc:
-        _fail(str(exc))
+    if path is not None:
+        write_key_file(key, path, replace=replace)
+    else:
+        seal_key(key, cfg.paths.sealed_vault_key)
 
 
 def _load_sealed_key(cfg: Config) -> bytes:
@@ -618,7 +632,11 @@ def vault_restore(backup: Path,
         vault, key = restore_backup(backup.read_bytes(), passphrase, cfg.paths.vault)
     except CredentialError as exc:
         _fail(str(exc))
-    _store_key(cfg, key, replace=True)
+    try:
+        _store_key(cfg, key, replace=True)
+    except (CredentialError, OSError) as exc:
+        cfg.paths.vault.unlink(missing_ok=True)
+        _fail(f"could not store the vault key: {exc}; the restore was undone, run it again")
     _chown_service(cfg.paths.vault, service_user)
     typer.echo(f"Restored {len(vault.names())} entries; key sealed for this host.")
 
@@ -632,9 +650,27 @@ def vault_rekey(escrow_out: Path) -> None:
     passphrase = _prompt_secret("New escrow passphrase (16+ chars): ")
     check_passphrase_strength(passphrase)
     new_key = generate_key()
+    previous = cfg.paths.vault.read_bytes()
     new_vault = vault.rekey(new_key)
-    _store_key(cfg, new_key, replace=True)
-    write_escrow(escrow_out, new_key, new_vault.key_id, passphrase)
+
+    def undo(reason: str) -> NoReturn:
+        # Put the old ciphertext back so the stored (old) key keeps opening the vault.
+        try:
+            atomic_write(cfg.paths.vault, previous)
+        except OSError:
+            _fail(f"{reason}; restoring the old vault also failed: copy "
+                  f"{cfg.paths.vault}.bak over {cfg.paths.vault} before restarting scalar")
+        _fail(f"{reason}; the vault was not changed")
+
+    try:
+        write_escrow(escrow_out, new_key, new_vault.key_id, passphrase)
+    except OSError as exc:
+        undo(f"could not write the escrow file {escrow_out}: {exc.strerror or exc}")
+    try:
+        _store_key(cfg, new_key, replace=True)
+    except (CredentialError, OSError) as exc:
+        escrow_out.unlink(missing_ok=True)
+        undo(f"could not store the new vault key: {exc}")
     typer.echo(f"Rekeyed to key id {new_vault.key_id}. Restart scalar. "
                f"Old escrow files no longer work; store {escrow_out} offline.")
 
@@ -662,7 +698,7 @@ def device_allow_network(
     if docker:
         try:
             typer.echo(docker_egress_rules(
-                _cfg(), subnet or os.environ.get("SCALAR_EGRESS_SUBNET") or DEFAULT_EGRESS_SUBNET),
+                _cfg(), subnet or os.environ.get(EGRESS_SUBNET_ENV) or DEFAULT_EGRESS_SUBNET),
                 nl=False)
         except ValueError as exc:
             _fail(str(exc))
