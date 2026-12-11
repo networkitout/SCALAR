@@ -183,3 +183,66 @@ def test_installer_verify_only_is_read_only_and_documented() -> None:
     assert "exit 0" in case_block
     assert case_block.index("verify_installation") < case_block.index("exit 0")
     assert "apt-get" not in case_block
+
+
+def _run_preflight(tmp_path: Path, os_release: str, systemd: int, python: tuple[int, int],
+                   creds: bool) -> subprocess.CompletedProcess[str]:
+    """Run the installer's preflight against a stubbed host (PATH holds only the stubs)."""
+    import shutil
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stubs = {
+        "systemctl": f"echo 'systemd {systemd} ({systemd}.4-1ubuntu1)'",
+        "python3": ("case \"$1\" in -V) echo 'Python {0}.{1}.0' ;; "
+                    "*) exit $(( ({0} * 100 + {1}) < 312 )) ;; esac").format(*python),
+    }
+    if creds:
+        stubs["systemd-creds"] = "exit 0"
+    for name, body in stubs.items():
+        (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n")
+        (bin_dir / name).chmod(0o755)
+    awk = shutil.which("awk")
+    assert awk
+    (bin_dir / "awk").symlink_to(awk)
+    release = tmp_path / "os-release"
+    release.write_text(os_release)
+
+    script = INSTALLER.read_text()
+    start = script.index("preflight() {")
+    block = script[start:script.index("\n}\n", start) + 3].replace("/etc/os-release", str(release))
+    return subprocess.run([shutil.which("bash") or "bash", "-eu"], input=block + "\npreflight\n",
+                          text=True, capture_output=True, check=False,
+                          env={"PATH": str(bin_dir)})
+
+
+UBUNTU_2404 = 'ID=ubuntu\nVERSION_ID="24.04"\nPRETTY_NAME="Ubuntu 24.04.3 LTS"\n'
+UBUNTU_2204 = 'ID=ubuntu\nVERSION_ID="22.04"\nPRETTY_NAME="Ubuntu 22.04.5 LTS"\n'
+UBUNTU_2604 = 'ID=ubuntu\nVERSION_ID="26.04"\nPRETTY_NAME="Ubuntu 26.04 LTS"\n'
+
+
+def test_preflight_accepts_tested_release_quietly(tmp_path: Path) -> None:
+    result = _run_preflight(tmp_path, UBUNTU_2404, 255, (3, 12), creds=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "" and result.stderr == ""
+
+
+def test_preflight_continues_on_untested_release_with_the_capabilities(tmp_path: Path) -> None:
+    result = _run_preflight(tmp_path, UBUNTU_2604, 259, (3, 14), creds=True)
+    assert result.returncode == 0, result.stderr
+    assert "Ubuntu 26.04 LTS" in result.stdout and "Continuing" in result.stdout
+
+
+def test_preflight_lists_every_missing_capability(tmp_path: Path) -> None:
+    result = _run_preflight(tmp_path, UBUNTU_2204, 249, (3, 10), creds=False)
+    assert result.returncode == 1
+    assert "systemd-creds is missing (systemd 249 here)" in result.stderr
+    assert "Python 3.10.0 is too old" in result.stderr
+    assert "do-release-upgrade" in result.stderr
+
+
+def test_preflight_runs_only_for_install_after_argument_handling() -> None:
+    script = INSTALLER.read_text()
+    case_end = script.index("\nesac")
+    assert "\npreflight\n" in script[case_end:script.index('echo "==> packages"')]
+    assert "SYSTEMD_VER" not in script

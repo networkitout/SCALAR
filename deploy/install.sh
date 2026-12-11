@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Install scalar on Ubuntu 24.04 (run as root from the repository root).
+# Install scalar (tested on Ubuntu 24.04; other hosts with systemd >= 250 and Python >= 3.12 can install).
+# Run as root from the repository root:
 #   sudo bash deploy/install.sh
 # Idempotent: re-running upgrades the package and keeps config, vault and state.
 set -euo pipefail
@@ -50,13 +51,40 @@ verify_installation() {
     echo "    scalar $installed_version: CLI, config, units, and database verified"
 }
 
+# Check what SCALAR needs from the host, not its release number: any distribution with
+# these capabilities can install. All problems are reported together, before any change.
+preflight() {
+    local problems="" systemd_ver
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    if [[ "${ID:-}" != "ubuntu" || "${VERSION_ID:-}" != "24.04" ]]; then
+        echo "note: SCALAR is tested on Ubuntu 24.04; this host is ${PRETTY_NAME:-unknown}." \
+             "Continuing: the checks below decide whether it can run SCALAR."
+    fi
+
+    systemd_ver=$(systemctl --version 2>/dev/null | awk 'NR==1 {print $2}')
+    systemd_ver=${systemd_ver%%[!0-9]*}
+    if ! command -v systemd-creds >/dev/null 2>&1; then
+        problems+="  - systemd-creds is missing (systemd ${systemd_ver:-unknown} here): the vault key"
+        problems+=$'\n    is sealed with LoadCredentialEncrypted=, which needs systemd 250 or later\n'
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        problems+=$'  - python3 is missing: SCALAR needs Python 3.12 or later\n'
+    elif ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; then
+        problems+="  - $(python3 -V 2>&1) is too old: SCALAR needs Python 3.12 or later"$'\n'
+    fi
+
+    [[ -z "$problems" ]] && return 0
+    printf 'error: this host cannot run SCALAR yet:\n%s' "$problems" >&2
+    if [[ "${ID:-}" == "ubuntu" && "${VERSION_ID:-}" == "22.04" ]]; then
+        echo "Ubuntu 22.04 ships systemd 249 and Python 3.10; upgrade the host to 24.04" \
+             "(sudo do-release-upgrade) and run this installer again." >&2
+    fi
+    exit 1
+}
+
 [[ $EUID -eq 0 ]] || die "run as root"
 [[ -s "$SRC_DIR/requirements.lock" ]] || die "requirements.lock is missing; use a complete release checkout"
-
-. /etc/os-release
-[[ "${VERSION_ID:-}" == "24.04" ]] || echo "warning: tested on Ubuntu 24.04 only (found ${PRETTY_NAME:-unknown})"
-SYSTEMD_VER=$(systemctl --version | awk 'NR==1 {print $2}')
-(( SYSTEMD_VER >= 250 )) || die "systemd >= 250 is required for encrypted credentials (found $SYSTEMD_VER)"
 
 case "${1:-}" in
     "")
@@ -75,8 +103,14 @@ case "${1:-}" in
         ;;
 esac
 
+preflight
+
 echo "==> packages"
 apt-get update -qq
+if ! apt-cache policy postgresql-16 2>/dev/null | grep -q 'Candidate: [0-9]'; then
+    die "postgresql-16 is not available from this host's apt sources; add the PostgreSQL" \
+        "apt repository (https://wiki.postgresql.org/wiki/Apt) and run this installer again"
+fi
 DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv python3-pip rsyslog nftables postgresql-16
 
 echo "==> accounts"

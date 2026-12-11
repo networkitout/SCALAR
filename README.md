@@ -297,6 +297,13 @@ cd /path/to/scalar-release
 sudo bash deploy/install.sh
 ```
 
+Ubuntu 24.04 is the tested platform, but the installer checks capabilities rather than the
+release number. Any host with systemd 250 or later (for `systemd-creds` and
+`LoadCredentialEncrypted=`), Python 3.12 or later, and a `postgresql-16` apt package can
+install; other releases get a note and continue. Ubuntu 22.04 does not qualify (systemd 249,
+Python 3.10): upgrade it to 24.04 first. The installer lists every missing capability before
+it changes anything.
+
 The final `CLI, config, units, and database verified` line confirms package installation,
 configuration parsing, systemd unit syntax, and PostgreSQL peer access. Re-run that read-only
 gate at any time from the same release checkout:
