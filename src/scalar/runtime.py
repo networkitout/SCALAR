@@ -12,6 +12,7 @@ import httpx
 
 from scalar.config import DEFAULT_CONFIG_PATH, Config, Device
 from scalar.secrets.base import Credential
+from scalar.secrets.key_file import key_file_path, read_key_file
 from scalar.secrets.resolver import CredentialRef, LockoutGuard, Resolver
 from scalar.secrets.systemd_creds import (
     VAULT_KEY_CRED_NAME,
@@ -25,9 +26,13 @@ KeyLoader = Callable[[], bytes]
 
 
 def default_key_loader(cfg: Config) -> KeyLoader:
-    """Inside the systemd unit: $CREDENTIALS_DIRECTORY. Otherwise (root CLI): systemd-creds."""
+    """Docker: $SCALAR_VAULT_KEY_FILE. Inside the systemd unit: $CREDENTIALS_DIRECTORY.
+    Otherwise (root CLI): systemd-creds."""
 
     def load() -> bytes:
+        path = key_file_path()
+        if path is not None:
+            return read_key_file(path)
         if os.environ.get("CREDENTIALS_DIRECTORY"):
             return load_key_from_credentials_directory(VAULT_KEY_CRED_NAME)
         return unseal_key(cfg.paths.sealed_vault_key)

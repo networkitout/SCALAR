@@ -57,6 +57,7 @@ from scalar.secrets.escrow import (
     restore_backup,
     write_escrow,
 )
+from scalar.secrets.key_file import key_file_path, read_key_file, write_key_file
 from scalar.secrets.resolver import CredentialRef, stale_entries
 from scalar.secrets.systemd_creds import seal_key, unseal_key
 from scalar.secrets.vault import Vault, atomic_write, generate_key
@@ -424,7 +425,7 @@ def bootstrap(
 ) -> None:
     """Create the vault and its master key (root, once per server)."""
     cfg = _cfg()
-    if cfg.paths.vault.exists() or cfg.paths.sealed_vault_key.exists():
+    if cfg.paths.vault.exists() or _sealed_key_path(cfg).exists():
         _fail("vault or sealed key already exists; use `vault rekey` or `vault restore`")
     typer.echo("Choose an escrow passphrase (16+ characters). Without it, a rebuilt server "
                "cannot recover the vault.")
@@ -435,12 +436,36 @@ def bootstrap(
         _fail(str(exc))
     key = generate_key()
     vault = Vault.create(cfg.paths.vault, key)
-    seal_key(key, cfg.paths.sealed_vault_key)
+    _store_key(cfg, key)
     write_escrow(escrow_out, key, vault.key_id, passphrase)
     _chown_service(cfg.paths.vault, service_user)
     typer.echo(f"Vault created at {cfg.paths.vault} (key id {vault.key_id})")
-    typer.echo(f"Sealed key: {cfg.paths.sealed_vault_key}")
+    typer.echo(f"Sealed key: {_sealed_key_path(cfg)}")
     typer.echo(f"Escrow file: {escrow_out}  <-- store it offline, then delete it here")
+
+
+def _sealed_key_path(cfg: Config) -> Path:
+    """Where the vault key lives: the Docker key file, or the systemd-creds credential."""
+    return key_file_path() or cfg.paths.sealed_vault_key
+
+
+def _store_key(cfg: Config, key: bytes, *, replace: bool = False) -> None:
+    path = key_file_path()
+    try:
+        if path is not None:
+            write_key_file(key, path, replace=replace)
+        else:
+            seal_key(key, cfg.paths.sealed_vault_key)
+    except CredentialError as exc:
+        _fail(str(exc))
+
+
+def _load_sealed_key(cfg: Config) -> bytes:
+    path = key_file_path()
+    try:
+        return read_key_file(path) if path is not None else unseal_key(cfg.paths.sealed_vault_key)
+    except CredentialError as exc:
+        _fail(str(exc))
 
 
 def _chown_service(path: Path, user: str) -> None:
@@ -449,6 +474,8 @@ def _chown_service(path: Path, user: str) -> None:
         import pwd
 
         pw = pwd.getpwnam(user)
+        if os.geteuid() == pw.pw_uid:
+            return  # already the service user (Docker): nothing to hand over
         os.chown(path, pw.pw_uid, grp.getgrgid(pw.pw_gid).gr_gid)
     except (ImportError, KeyError, PermissionError) as exc:
         typer.echo(f"warning: could not chown {path} to {user}: {exc}", err=True)
@@ -567,7 +594,7 @@ def vault_restore(backup: Path,
         vault, key = restore_backup(backup.read_bytes(), passphrase, cfg.paths.vault)
     except CredentialError as exc:
         _fail(str(exc))
-    seal_key(key, cfg.paths.sealed_vault_key)
+    _store_key(cfg, key, replace=True)
     _chown_service(cfg.paths.vault, service_user)
     typer.echo(f"Restored {len(vault.names())} entries; key sealed for this host.")
 
@@ -576,13 +603,13 @@ def vault_restore(backup: Path,
 def vault_rekey(escrow_out: Path) -> None:
     """Replace the master key, re-encrypt every entry, write a new escrow file."""
     cfg = _cfg()
-    old_key = unseal_key(cfg.paths.sealed_vault_key)
+    old_key = _load_sealed_key(cfg)
     vault = Vault.open(cfg.paths.vault, old_key)
     passphrase = _prompt_secret("New escrow passphrase (16+ chars): ")
     check_passphrase_strength(passphrase)
     new_key = generate_key()
     new_vault = vault.rekey(new_key)
-    seal_key(new_key, cfg.paths.sealed_vault_key)
+    _store_key(cfg, new_key, replace=True)
     write_escrow(escrow_out, new_key, new_vault.key_id, passphrase)
     typer.echo(f"Rekeyed to key id {new_vault.key_id}. Restart scalar. "
                f"Old escrow files no longer work; store {escrow_out} offline.")

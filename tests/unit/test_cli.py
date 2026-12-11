@@ -333,3 +333,57 @@ def test_web_account_creation_prompts_and_stores_only_hash(cfg_path: Path,
     path = cfg_path.parent / "web-users.json"
     assert password not in path.read_text() and password not in result.output
     assert AuthStore(path).login("admin", password, "127.0.0.1")[1].username == "admin"
+
+
+# ---- Docker deployment: key file instead of systemd-creds ----------------------------------
+
+
+@pytest.fixture
+def docker_key(cfg_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    import shutil
+
+    path = cfg_path.parent / "key" / "scalar.vault-key"
+    monkeypatch.setenv("SCALAR_VAULT_KEY_FILE", str(path))
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which",
+                        lambda name, *a, **k: None if name == "systemd-creds"
+                        else real_which(name, *a, **k))
+    monkeypatch.setattr(cli, "_prompt_secret", lambda *a, **k: "correct horse battery staple")
+    return path
+
+
+def test_bootstrap_with_key_file(cfg_path: Path, docker_key: Path) -> None:
+    from scalar.secrets.key_file import read_key_file
+
+    escrow = cfg_path.parent / "escrow.json"
+    r = runner.invoke(cli.app, ["--config", str(cfg_path), "bootstrap", "--escrow-out", str(escrow)])
+    assert r.exit_code == 0, r.output
+    assert escrow.exists()
+    Vault.open(cfg_path.parent / "vault", read_key_file(docker_key))
+    assert str(docker_key) in r.output
+
+
+def test_bootstrap_twice_refuses(cfg_path: Path, docker_key: Path) -> None:
+    escrow = cfg_path.parent / "escrow.json"
+    args = ["--config", str(cfg_path), "bootstrap", "--escrow-out", str(escrow)]
+    assert runner.invoke(cli.app, args).exit_code == 0
+    before = docker_key.read_bytes()
+    (cfg_path.parent / "vault").unlink()  # only the key file is left behind
+    r = runner.invoke(cli.app, args)
+    assert r.exit_code == 1 and "already exists" in r.output
+    assert docker_key.read_bytes() == before
+
+
+def test_rekey_with_key_file(cfg_path: Path, docker_key: Path) -> None:
+    from scalar.secrets.key_file import read_key_file
+
+    escrow = cfg_path.parent / "escrow.json"
+    assert runner.invoke(cli.app, ["--config", str(cfg_path), "bootstrap",
+                                   "--escrow-out", str(escrow)]).exit_code == 0
+    old = read_key_file(docker_key)
+    r = runner.invoke(cli.app, ["--config", str(cfg_path), "vault", "rekey",
+                                str(cfg_path.parent / "escrow2.json")])
+    assert r.exit_code == 0, r.output
+    new = read_key_file(docker_key)
+    assert new != old
+    Vault.open(cfg_path.parent / "vault", new)
