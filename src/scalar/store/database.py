@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import uuid
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import (
@@ -33,7 +35,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.engine import URL, Connection, Engine, make_url
 
 from scalar.detect.findings import (
     AuditTrail,
@@ -163,6 +165,29 @@ def _aware(value: datetime | None) -> datetime | None:
     return value.replace(tzinfo=UTC) if value is not None and value.tzinfo is None else value
 
 
+DB_PASSWORD_FILE_ENV = "SCALAR_DB_PASSWORD_FILE"  # noqa: S105 - an env var name
+
+
+def database_url_with_password(url: str) -> URL:
+    """Docker: add the password from ``$SCALAR_DB_PASSWORD_FILE`` to a password-less URL.
+
+    The password never appears in the config file, the environment or the logs.
+    """
+    parsed = make_url(url)
+    path = os.environ.get(DB_PASSWORD_FILE_ENV)
+    if not path or parsed.password is not None:
+        return parsed
+    try:
+        password = Path(path).read_text().rstrip("\r\n")
+    except OSError as exc:
+        raise ValueError(f"cannot read the database password file named by "
+                         f"{DB_PASSWORD_FILE_ENV}: {type(exc).__name__}") from exc
+    if not password:
+        raise ValueError(f"the database password file named by {DB_PASSWORD_FILE_ENV} is empty")
+    registry.register(password)
+    return parsed.set(password=password)
+
+
 class Database:
     def __init__(self, url: str | Engine) -> None:
         if isinstance(url, Engine):
@@ -171,7 +196,7 @@ class Database:
             if not url.startswith("postgresql+psycopg:"):
                 raise ValueError("database_url must use postgresql+psycopg")
             self.engine = create_engine(
-                url,
+                database_url_with_password(url),
                 pool_pre_ping=True,
                 pool_timeout=10,
                 connect_args={"connect_timeout": 10, "options": "-c statement_timeout=30000"},

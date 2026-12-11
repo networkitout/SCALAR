@@ -471,3 +471,64 @@ def test_web_read_models_on_storage_backend(database: Database, tmp_path: Path) 
     assert health["database"]["pending_notifications"] == 1
     if database.engine.dialect.name == "postgresql":
         assert health["database"]["database_bytes"] > 0
+
+
+# ---- Docker deployment: password from SCALAR_DB_PASSWORD_FILE -------------------------------
+
+
+def test_password_file_applied(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scalar.store.database import database_url_with_password
+
+    secret = tmp_path / "db_password"
+    secret.write_text("s3cret-db-pass\n")
+    monkeypatch.setenv("SCALAR_DB_PASSWORD_FILE", str(secret))
+    url = database_url_with_password("postgresql+psycopg://scalar@db:5432/scalar")
+    assert url.password == "s3cret-db-pass"
+    assert url.host == "db" and url.username == "scalar"
+
+
+def test_password_in_url_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scalar.store.database import database_url_with_password
+
+    secret = tmp_path / "db_password"
+    secret.write_text("from-file\n")
+    monkeypatch.setenv("SCALAR_DB_PASSWORD_FILE", str(secret))
+    assert database_url_with_password("postgresql+psycopg://u:inline@db/scalar").password == "inline"
+
+
+def test_no_env_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scalar.store.database import database_url_with_password
+
+    monkeypatch.delenv("SCALAR_DB_PASSWORD_FILE", raising=False)
+    url = database_url_with_password("postgresql+psycopg:///scalar")
+    assert url.password is None and url.database == "scalar"
+
+
+def test_password_registered_for_redaction(tmp_path: Path,
+                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    from scalar.redact import registry
+    from scalar.store.database import database_url_with_password
+
+    secret = tmp_path / "db_password"
+    secret.write_text("Zq9-redact-me-7781\n")
+    monkeypatch.setenv("SCALAR_DB_PASSWORD_FILE", str(secret))
+    database_url_with_password("postgresql+psycopg://scalar@db/scalar")
+    assert "Zq9-redact-me-7781" not in registry.scrub("login Zq9-redact-me-7781 failed")
+
+
+def test_missing_password_file_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scalar.store.database import database_url_with_password
+
+    monkeypatch.setenv("SCALAR_DB_PASSWORD_FILE", str(tmp_path / "absent"))
+    with pytest.raises(ValueError, match="SCALAR_DB_PASSWORD_FILE"):
+        database_url_with_password("postgresql+psycopg://scalar@db/scalar")
+
+
+def test_database_uses_password_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scalar.store.database import Database
+
+    secret = tmp_path / "db_password"
+    secret.write_text("engine-pass\n")
+    monkeypatch.setenv("SCALAR_DB_PASSWORD_FILE", str(secret))
+    db = Database("postgresql+psycopg://scalar@db:5432/scalar")
+    assert db.engine.url.password == "engine-pass"
