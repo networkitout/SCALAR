@@ -101,3 +101,10 @@ def test_dockerfile_uses_require_hashes_and_nonroot() -> None:
     assert "USER scalar" in text
     froms = [line for line in text.splitlines() if line.startswith("FROM python")]
     assert froms and all("@sha256:" in line for line in froms)
+
+
+def test_rsyslog_umask_lets_daemon_prune_sources() -> None:
+    # The tailer (gid scalar) unlinks consumed files, so per-sender directories must keep
+    # the generated dirCreateMode 0770: rsyslog's default umask 022 would strip group write.
+    conf = (ROOT / "deploy" / "docker" / "rsyslog.conf").read_text()
+    assert "$Umask 0007" in conf
