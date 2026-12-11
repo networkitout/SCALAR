@@ -387,3 +387,39 @@ def test_rekey_with_key_file(cfg_path: Path, docker_key: Path) -> None:
     new = read_key_file(docker_key)
     assert new != old
     Vault.open(cfg_path.parent / "vault", new)
+
+
+# ---- scalar health (container HEALTHCHECK) --------------------------------------------------
+
+
+def _health_cfg(tmp_path: Path) -> Path:
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["paths"] = {"state_dir": str(tmp_path)}
+    p = tmp_path / "config.yaml"
+    p.write_text(yaml.safe_dump(doc))
+    return p
+
+
+def test_health_fresh(tmp_path: Path) -> None:
+    cfg = _health_cfg(tmp_path)
+    (tmp_path / "status.json").write_text(json.dumps(
+        {"updated_at": datetime.now(UTC).isoformat(), "state": "degraded"}))
+    r = runner.invoke(cli.app, ["--config", str(cfg), "health"])
+    assert r.exit_code == 0, r.output
+    assert r.output.strip() == "ok"
+
+
+def test_health_stale(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    cfg = _health_cfg(tmp_path)
+    (tmp_path / "status.json").write_text(json.dumps(
+        {"updated_at": (datetime.now(UTC) - timedelta(seconds=120)).isoformat()}))
+    r = runner.invoke(cli.app, ["--config", str(cfg), "health"])
+    assert r.exit_code == 1 and "stale" in r.output
+
+
+def test_health_missing(tmp_path: Path) -> None:
+    cfg = _health_cfg(tmp_path)
+    r = runner.invoke(cli.app, ["--config", str(cfg), "health"])
+    assert r.exit_code == 1 and "status" in r.output

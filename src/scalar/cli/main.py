@@ -935,6 +935,22 @@ def status(as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
         raise typer.Exit(1)
 
 
+@app.command()
+def health() -> None:
+    """Liveness for container health checks: the daemon wrote its status in the last minute."""
+    path = _cfg().paths.state_dir / "status.json"
+    try:
+        updated = datetime.fromisoformat(json.loads(path.read_bytes())["updated_at"])
+    except FileNotFoundError:
+        _fail(f"no daemon status at {path}")
+    except (OSError, ValueError, KeyError, TypeError):
+        _fail(f"cannot read daemon status at {path}")
+    age = (datetime.now(UTC) - updated).total_seconds()
+    if age > 60:
+        _fail(f"daemon status is stale ({age:.0f}s old)")
+    typer.echo("ok")
+
+
 @notify_app.command("test")
 def notify_test() -> None:
     """Queue a test alert through the daemon's durable delivery pipeline."""

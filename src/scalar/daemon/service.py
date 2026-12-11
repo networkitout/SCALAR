@@ -36,6 +36,7 @@ from scalar.config import Config, Device, DeviceMode, load_config
 from scalar.control import ControlError, ControlRequest, ControlServer
 from scalar.daemon import sdnotify
 from scalar.daemon.health import ResourceMonitor
+from scalar.daemon.watchdog import StallWatchdog, container_watchdog_seconds, heartbeat
 from scalar.detect.config_diff import diff_configs
 from scalar.detect.config_risk import load_risk_rules
 from scalar.detect.exposure import STALE_AFTER_DAYS, ExposureReport, assess, load_cve_data
@@ -1425,6 +1426,17 @@ def run_service(rt: Runtime) -> None:
         for sig in (signal.SIGTERM, signal.SIGINT):
             with contextlib.suppress(NotImplementedError):
                 loop.add_signal_handler(sig, svc.stop)
-        await svc.run()
+        timeout = container_watchdog_seconds()
+        if timeout is None:
+            await svc.run()
+            return
+        dog = StallWatchdog(timeout)
+        dog.start()
+        beats = asyncio.create_task(heartbeat(dog, min(30.0, timeout / 6)), name="heartbeat")
+        try:
+            await svc.run()
+        finally:
+            beats.cancel()
+            dog.stop()
 
     asyncio.run(main())
