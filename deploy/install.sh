@@ -79,6 +79,8 @@ preflight() {
     if [[ "${ID:-}" == "ubuntu" && "${VERSION_ID:-}" == "22.04" ]]; then
         echo "Ubuntu 22.04 ships systemd 249 and Python 3.10; upgrade the host to 24.04" \
              "(sudo do-release-upgrade) and run this installer again." >&2
+        echo "Or run SCALAR in Docker on this host instead (docker compose up -d);" \
+             "see README.md, \"Quick start: Docker\"." >&2
     fi
     exit 1
 }

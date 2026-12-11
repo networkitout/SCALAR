@@ -239,6 +239,7 @@ def test_preflight_lists_every_missing_capability(tmp_path: Path) -> None:
     assert "systemd-creds is missing (systemd 249 here)" in result.stderr
     assert "Python 3.10.0 is too old" in result.stderr
     assert "do-release-upgrade" in result.stderr
+    assert "docker compose up -d" in result.stderr and "Quick start: Docker" in result.stderr
 
 
 def test_preflight_runs_only_for_install_after_argument_handling() -> None:

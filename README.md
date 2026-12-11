@@ -301,7 +301,7 @@ Ubuntu 24.04 is the tested platform, but the installer checks capabilities rathe
 release number. Any host with systemd 250 or later (for `systemd-creds` and
 `LoadCredentialEncrypted=`), Python 3.12 or later, and a `postgresql-16` apt package can
 install; other releases get a note and continue. Ubuntu 22.04 does not qualify (systemd 249,
-Python 3.10): upgrade it to 24.04 first. The installer lists every missing capability before
+Python 3.10): upgrade it to 24.04 first, or use **Quick start: Docker** below. The installer lists every missing capability before
 it changes anything.
 
 The final `CLI, config, units, and database verified` line confirms package installation,
@@ -398,6 +398,111 @@ New devices stay in `mode: observe`: read-only NITRO plus passive syslog. Save a
 or TLS pin changes automatically; password rotation is picked up automatically.
 The dashboard can run before the monitoring daemon; it will show the stopped/unconfigured
 state. Starting the dashboard does not start appliance polling.
+
+## Quick start: Docker (any Linux host)
+
+Use this where the native installer cannot run, for example Ubuntu 22.04 (systemd 249,
+Python 3.10). The images bring Python 3.12, rsyslog and PostgreSQL 16; the host needs only
+Docker Engine with Compose v2. Run every command from the repository checkout. Read
+**Docker deployment** in [docs/threat-model.md](docs/threat-model.md) first: the vault key
+is protected differently than in the native install.
+
+```bash
+cd /path/to/scalar-release
+sudo docker compose up -d --build
+sudo docker compose ps
+```
+
+The first start creates everything it needs and changes nothing on the host outside the
+checkout and Docker's own storage:
+
+| Service | Runs | Notes |
+|---|---|---|
+| `init` | once, as root | Creates volumes with the right owners, writes `docker-data/config/config.yaml` from the Docker example, generates the database passwords |
+| `db` | PostgreSQL 16 | Internal network only, no published port; SCALAR's role is not a superuser |
+| `migrate` | once | `scalar db init` |
+| `scalar` | monitoring daemon, uid 10001 | The only container with the vault, its key and `docker-data/export` |
+| `web` | dashboard | Published on the host's `127.0.0.1:8080` only (`SCALAR_WEB_PORT` changes the port) |
+| `rsyslog` | syslog listener | Host network, TCP 514, so files keep the real NetScaler source IP |
+
+`scalar` and `web` should report `healthy` within a minute, before any configuration: the
+daemon runs idle and reports what is missing. Admin commands run in the `scalar` container
+as the service user; no `sudo` inside the container.
+
+1. **Edit `docker-data/config/config.yaml`** (owned by uid 10001, so use `sudo`): devices, HA
+   pairs, notification sinks, `syslog.admin_networks`/`admin_users`. Keep the `paths` and
+   `database_url` from the Docker example. Put CA bundles next to it and refer to them as
+   `/etc/scalar/<file>`.
+2. **Create the vault.** The escrow file is written to `docker-data/export/` on the host;
+   move it offline, then delete it there:
+   ```bash
+   sudo docker compose exec scalar scalar bootstrap --escrow-out /export/scalar-escrow.json
+   ```
+3. **Pin each appliance, print the NetScaler snippets, store and test credentials:**
+   ```bash
+   sudo docker compose exec scalar scalar device pin 10.0.0.10
+   sudo docker compose exec scalar scalar snippets ns-gw-01 --server-ip <this-server-ip>
+   sudo docker compose exec scalar scalar cred set sc_nitro
+   sudo docker compose exec scalar scalar cred test sc_nitro
+   sudo docker compose exec scalar scalar probe ns-gw-02
+   ```
+4. **Restart the daemon and rsyslog** so they pick up the vault and the inventory. Restart
+   `rsyslog` again whenever devices or `syslog_sources` change; it regenerates its listener
+   configuration from `config.yaml` at start:
+   ```bash
+   sudo docker compose restart scalar rsyslog
+   ```
+5. **Firewall.** rsyslog listens on the host's TCP 514. Install the nftables rules that
+   allow it only from inventory addresses, and restrict SCALAR's outbound traffic, which
+   Docker does not limit by default (see the threat model). Both commands only print rules:
+   review them, then load and persist them in your host firewall configuration:
+   ```bash
+   sudo docker compose exec scalar scalar rsyslog-config --nft
+   sudo docker compose exec scalar scalar device allow-network --docker
+   ```
+   The second prints `DOCKER-USER` rules for SCALAR's egress network
+   (`SCALAR_EGRESS_SUBNET`, default `172.31.250.0/24`): appliance NITRO ports are allowed;
+   fill in your SMTP relay, SIEM and webhook addresses before loading them.
+6. **Verify:**
+   ```bash
+   sudo docker compose ps
+   sudo docker compose exec scalar scalar status
+   sudo docker compose exec scalar scalar notify test
+   sudo docker compose logs --tail 50 scalar
+   ```
+7. **Dashboard (optional).** Create the first account in the `scalar` container (the web
+   container cannot write state), then open `http://127.0.0.1:8080` on the server or through
+   the SSH tunnel in **Access the Web UI**:
+   ```bash
+   sudo docker compose exec scalar scalar web user-set admin
+   ```
+   `web allow-http` is not available in Docker; for network access, put an HTTPS reverse
+   proxy in front of the published loopback port and set `web.public_url`.
+
+Supervision: every service restarts unless you stop it. `scalar` and `web` have health
+checks (`scalar health` checks that the daemon wrote its status in the last minute), and
+the daemon exits on its own if its event loop stalls for 180 seconds
+(`SCALAR_WATCHDOG_SEC`), so Docker restarts it. A crash loop keeps restarting with
+back-off; watch `docker compose ps` for a growing restart count.
+
+Upgrades keep all data:
+
+```bash
+git pull
+sudo docker compose up -d --build
+```
+
+Backups: back up the `scalar_vault` volume together with an escrow file or a
+`vault backup` (written to `/export`), never together with the `scalar_key` volume: the key
+in that volume decrypts the vault on any host. Also back up `docker-data/config`,
+`scalar_state` (config history, archive) and `scalar_pgdata` (or `pg_dump`). Moving from a
+native install: `sudo scalar vault backup /root/vault.backup` on the old host, copy the
+file to `docker-data/export/`, then run
+`sudo docker compose exec scalar scalar vault restore /export/vault.backup` instead of
+step 2 (bootstrap), and delete the copy in `docker-data/export/`.
+
+`docker compose down` keeps the data; `docker compose down -v` deletes every volume,
+including the vault, its key and the database.
 
 ## Offline forensic analysis (no service or appliance access)
 

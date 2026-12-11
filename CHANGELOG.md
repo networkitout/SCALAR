@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+**Docker deployment.** `docker compose up -d --build` runs SCALAR on any Linux host with
+Docker Engine and Compose v2, including hosts the native installer rejects (Ubuntu 22.04).
+One image (`Dockerfile`, Python 3.12, hash-pinned dependencies, uid 10001) and a
+`compose.yaml` with `init`, `db` (PostgreSQL 16), `migrate`, `scalar`, `web` and `rsyslog`
+services. See README, "Quick start: Docker", and the new "Docker deployment" section of
+`docs/threat-model.md`: the vault key is stored unsealed in a volume only the daemon mounts,
+and egress is unrestricted until the printed `DOCKER-USER` rules are applied.
+
+- `SCALAR_VAULT_KEY_FILE`: keep the vault key in a file (0600) instead of systemd-creds;
+  `bootstrap`, `vault restore` and `vault rekey` write it.
+- `SCALAR_DB_PASSWORD_FILE`: database password from a file, registered for redaction.
+- `SCALAR_WATCHDOG_SEC`: outside systemd, the daemon exits after an event-loop stall.
+- New `scalar health` (status freshness for container health checks),
+  `web serve --container`, `device allow-network --docker`,
+  `rsyslog-config --quarantine-limit`.
+- `install.sh` points Ubuntu 22.04 hosts to the Docker quick start.
+
 ## 0.5.0
 
 **Renamed from netrescale to SCALAR (breaking).** Install fresh; there is no in-place upgrade.

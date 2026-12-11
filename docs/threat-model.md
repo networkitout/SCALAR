@@ -5,7 +5,7 @@
 | Asset | Where | Why it matters |
 |---|---|---|
 | NetScaler credentials (`sc_nitro`, `sc_sweep`) | `/var/lib/scalar/vault` (AES-256-GCM) | `sc_sweep` is a superuser on every appliance |
-| Vault master key | `/etc/credstore.encrypted/scalar.vault-key` (systemd-creds, host key) | It decrypts the vault |
+| Vault master key | `/etc/credstore.encrypted/scalar.vault-key` (systemd-creds, host key); Docker: `scalar_key` volume, unsealed (see below) | It decrypts the vault |
 | Escrow / backup files | Offline (operator's custody) | With the passphrase, they recover the vault on any host |
 | Config history | `/var/lib/scalar/configs` (raw, 0600) | Forensic record. Contains NetScaler-encrypted secrets and password hashes |
 | Findings | PostgreSQL findings/outbox, SIEM, email | Incident evidence |
@@ -55,6 +55,25 @@
 | Malicious config content (e.g. huge or odd quoting) | The tokenizer is bounded per line and rejects unterminated quotes. Diffs are capped in alerts |
 | Vault file tampering or corruption | AES-GCM authentication with AAD binding each entry to its name and key id. A key-check block detects a wrong key. Writes are atomic, with a `.bak` copy |
 | SCALAR itself is exploited | Hardened systemd unit (no capabilities, `ProtectSystem=strict`, syscall filter, private users/tmp/devices, egress IP allowlist). Hash-pinned dependencies |
+
+## Docker deployment
+
+The Docker deployment (README, "Quick start: Docker") runs the same code with the same
+web/daemon split, but without systemd. These properties differ from the native install:
+
+| Native install | Docker deployment |
+|---|---|
+| Vault key sealed with the host key (`/var/lib/systemd/credential.secret`); a copy of the sealed file alone is useless | The key is stored **unsealed** (base64, mode 0600, uid 10001) in the `scalar_key` volume under `/var/lib/docker/volumes` (root-only). A copy of that volume decrypts the vault on any host. **Back up `scalar_vault` and `scalar_key` separately, never together**; escrow files and `vault backup` are the portable recovery path |
+| Root can unseal the key | Root **and every member of the `docker` group** can read the key: `docker` group membership is root-equivalent (exec into the daemon, mount the volume). Limit it like root |
+| Hardened unit: no capabilities, `ProtectSystem=strict`, extra syscall filter sets, private users/tmp/devices, `ProtectProc=invisible` | `scalar`/`web`: non-root uid 10001, `cap_drop: ALL`, read-only root filesystem, `no-new-privileges`, Docker's default seccomp profile. No equivalent of the extra `SystemCallFilter=~…` sets, `PrivateUsers=` or `ProtectProc=` |
+| Egress allowlist (`IPAddressDeny=any` + `IPAddressAllow=`) | **No egress restriction until an admin applies firewall rules.** `scalar device allow-network --docker` prints `DOCKER-USER` rules for SCALAR's egress subnet; until they are loaded, the daemon and dashboard can reach any address |
+| PostgreSQL peer authentication (OS identity) | Password authentication on an internal Docker network (no published port). The password is generated on first start into the `scalar_db-secret` volume, readable inside `db`, `migrate`, `scalar` and `web`; never in environment variables or compose files. SCALAR's database role is still not a superuser |
+| Control socket trusts the `scalar` OS user | Trusts uid 10001 in any container that mounts the `scalar_run` volume (only `scalar` and `web`) |
+| Dashboard on a loopback listener; `web allow-http` limited by `IPAddressAllow=` | The dashboard listens on all interfaces of its own container network namespace and is published only on the host's `127.0.0.1`. Publishing it on another address exposes it, and Docker's published ports bypass host firewalls such as ufw. `web allow-http` is not available; use an SSH tunnel or an HTTPS reverse proxy. Every browser appears to come from the bridge gateway address, so login throttling applies per host, as for SSH-tunneled access natively |
+| `InaccessiblePaths=` hides the vault, its backup and the raw archive from the dashboard | `web` does not mount the vault, key or export volumes; an empty tmpfs hides `state/archive`; the state volume is read-only |
+| rsyslog drops privileges on the host | rsyslog runs in a container in the host network namespace (needed to see the real sender IP), starts as root with `NET_BIND_SERVICE`, `SETUID`, `SETGID`, `CHOWN`, and drops to `syslog:scalar` after binding TCP 514. Restrict 514 with the host nftables rules from `scalar rsyslog-config --nft` |
+| `WatchdogSec=` restarts a stalled daemon | The daemon exits itself after a 180 s event-loop stall (`SCALAR_WATCHDOG_SEC`) and Docker's restart policy restarts it. Docker has no start limit, so a crash loop never ends in a "failed" state: monitor the restart count |
+| `/var/lib/scalar` on the host disk | Escrow files are written to the host directory `docker-data/export` (owned by uid 10001); move them offline and delete them as with the native `/root` copy |
 
 ## Known gaps (tracked in design.md)
 
