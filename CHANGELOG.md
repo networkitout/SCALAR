@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Fix: on Ubuntu, rsyslog created per-sender syslog directories `0750` instead of `0770`
+  (its `/etc/rsyslog.conf` sets `$Umask 0022`), so the daemon could not remove consumed
+  source files. The generated drop-in now sets `$Umask 0002`. To upgrade, regenerate
+  `/etc/rsyslog.d/60-scalar.conf` (README step 7) and rerun `deploy/install.sh`, which makes
+  existing per-sender directories group-writable.
+- Syslog housekeeping logs a warning and skips a source file it may not remove, instead of
+  failing.
+
 ## 0.5.0
 
 **Renamed from netrescale to SCALAR (breaking).** Install fresh; there is no in-place upgrade.

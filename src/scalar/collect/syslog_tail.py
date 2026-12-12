@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
@@ -14,6 +15,8 @@ from scalar.config import Device
 from scalar.detect.findings import Finding
 from scalar.detect.severity import Severity
 from scalar.secrets.vault import atomic_write
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -146,6 +149,12 @@ class SyslogTailer:
                 removed += 1
             except FileNotFoundError:
                 pass
+            except PermissionError as exc:
+                log.warning("cannot remove consumed syslog file %s (%s); its directory must be"
+                            " group-writable (0770): regenerate /etc/rsyslog.d/60-scalar.conf"
+                            " with `scalar rsyslog-config` and rerun deploy/install.sh",
+                            path, exc.strerror)
+                continue
             updated.pop(relative)
         if updated != self.cursors:
             data = {"version": 1, "files": {path: asdict(cursor)

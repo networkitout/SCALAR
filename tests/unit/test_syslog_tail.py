@@ -1,3 +1,4 @@
+import logging
 from datetime import date
 from pathlib import Path
 
@@ -108,6 +109,29 @@ def test_retention_deletes_only_fully_acknowledged_files(feed) -> None:  # type:
     tailer.commit(next(tailer.batches(device)))
     assert tailer.prune(date(2026, 10, 5)) == 0
     assert tailer.prune(date(2026, 10, 7)) == 1
+    assert not path.exists()
+
+
+def test_prune_skips_unremovable_file_and_retries_later(  # type: ignore[no-untyped-def]
+    feed, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    tailer, device, path = feed
+    tailer.batch_lines = 100
+    tailer.commit(next(tailer.batches(device)))
+    unlink = Path.unlink
+
+    def denied(self: Path, missing_ok: bool = False) -> None:
+        if self == path:
+            raise PermissionError(13, "Permission denied", str(self))
+        unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", denied)
+    with caplog.at_level(logging.WARNING, logger="scalar.collect.syslog_tail"):
+        assert tailer.prune(date(2026, 10, 7)) == 0
+    assert path.exists()
+    assert str(path) in caplog.text and "0770" in caplog.text
+    monkeypatch.undo()
+    assert tailer.prune(date(2026, 10, 7)) == 1  # cursor kept, so the next run removes it
     assert not path.exists()
 
 

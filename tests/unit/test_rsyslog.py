@@ -21,3 +21,12 @@ def test_nftables_allows_only_inventory() -> None:
     nft = nftables_conf(load_config(EXAMPLE))
     assert "elements = { 10.0.0.10, 10.0.0.11 }" in nft
     assert "tcp dport 514 drop" in nft and "udp dport 514 drop" in nft
+
+
+def test_rsyslog_umask_keeps_generated_group_write() -> None:
+    # Ubuntu's /etc/rsyslog.conf sets $Umask 0022, which turns dirCreateMode 0770 into 0750
+    # and leaves the daemon (group scalar) unable to remove consumed files. The drop-in is
+    # included after that line, so its own $Umask wins.
+    lines = rsyslog_conf(load_config(EXAMPLE)).splitlines()
+    assert lines.count("$Umask 0002") == 1
+    assert lines.index("$Umask 0002") < next(i for i, line in enumerate(lines) if "omfile" in line)

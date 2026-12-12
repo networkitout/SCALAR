@@ -124,6 +124,11 @@ install -d -m 0770 -o root -g scalar /etc/scalar
 install -d -m 0700 -o scalar -g scalar /var/lib/scalar
 install -d -m 0750 -o scalar -g scalar /var/log/scalar
 install -d -m 0770 -o syslog -g scalar /var/log/scalar/syslog
+# Per-sender directories made before the drop-in set $Umask 0002 are 0750, so scalar cannot
+# remove consumed files. Repair as their owner: root must not chmod through syslog's symlinks.
+runuser -u syslog -- find /var/log/scalar/syslog -mindepth 1 -maxdepth 1 -type d \
+    -exec chmod g+rwx {} + \
+    || echo "    warning: some directories in /var/log/scalar/syslog are not 0770; fix them by hand"
 install -d -m 0700 -o root -g root /etc/credstore.encrypted
 
 echo "==> host key for systemd-creds"
