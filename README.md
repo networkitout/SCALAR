@@ -363,7 +363,9 @@ Complete these gates in order:
   Review and persist the printed firewall rules in your existing nftables configuration.
   Do not replace an existing firewall policy. Allow TCP/514 only from inventory NSIPs/SNIPs.
   Confirm the generated directories are `syslog:scalar`, mode `0770`, so acknowledged
-  source logs can be cleaned up after `syslog.source_days` (default two days).
+  source logs can be cleaned up after `syslog.source_days` (default two days). The drop-in
+  sets rsyslog's `$Umask 0002` for this: Ubuntu's `/etc/rsyslog.conf` sets `0022`, which
+  would create them `0750`.
 8. **Start and verify:**
    ```bash
    sudo systemctl daemon-reload

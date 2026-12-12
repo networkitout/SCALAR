@@ -129,6 +129,28 @@ def test_installer_repairs_application_access_without_exposing_state(tmp_path: P
     assert stat.S_IMODE(vault.stat().st_mode) == 0o600
 
 
+def test_installer_makes_existing_sender_directories_group_writable(tmp_path: Path) -> None:
+    root = tmp_path / "syslog"
+    sender = root / "192.0.2.10"
+    sender.mkdir(parents=True)
+    sender.chmod(0o750)
+    (sender / "2026-10-05.log").write_text("line\n")
+    (sender / "2026-10-05.log").chmod(0o640)
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o700)
+    (root / "link").symlink_to(outside)
+
+    script = INSTALLER.read_text()
+    start = script.index("runuser -u syslog -- find /var/log/scalar/syslog")
+    block = script[start:script.index("\n", script.index("|| echo", start))]
+    block = block.replace("runuser -u syslog -- ", "").replace("/var/log/scalar/syslog", str(root))
+    subprocess.run(["bash", "-eu"], input=block, text=True, check=True)
+
+    assert stat.S_IMODE(sender.stat().st_mode) == 0o770
+    assert stat.S_IMODE((sender / "2026-10-05.log").stat().st_mode) == 0o640
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o700  # symlinks are not followed
+
+
 @pytest.mark.linux
 @pytest.mark.parametrize("installed_version,web_available,success", [
     (__version__, "yes", True), ("outdated", "yes", False), (__version__, "no", False),
