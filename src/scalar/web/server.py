@@ -72,7 +72,9 @@ def container_bind_host(cfg: Config) -> str:
     if not ipaddress.ip_address(cfg.web.host).is_loopback:
         raise ValueError("web serve --container needs web.host to be a loopback address; "
                          "the compose port publish on 127.0.0.1 is the access boundary")
-    return "0.0.0.0"  # noqa: S104 - container netns only; published on host loopback
+    # All interfaces of the container's own network namespace only; compose publishes the
+    # port on the host's 127.0.0.1.
+    return "0.0.0.0"  # noqa: S104  # nosec B104
 
 
 def container_forwarded_ips() -> str:
