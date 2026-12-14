@@ -1,0 +1,240 @@
+from typing import Any
+
+import pytest
+
+from scalar.trace.model import extract_objects
+from scalar.trace.resolve import (
+    MAX_HOPS,
+    MAX_RESULTS,
+    Estate,
+    parse_url_query,
+    trace_url,
+)
+from tests.unit.trace_fixtures import ESTATE_LON, ESTATE_NYC
+
+PAIRS = {"adc-lon-01": "london-adc", "adc-lon-02": "london-adc"}
+
+
+def estate(lon2: str = ESTATE_LON, extra: str = "", lon1: str = ESTATE_LON) -> Estate:
+    return Estate({"adc-lon-01": extract_objects(lon1 + extra).objects,
+                   "adc-lon-02": extract_objects(lon2 + extra).objects,
+                   "adc-nyc-01": extract_objects(ESTATE_NYC).objects}, PAIRS)
+
+
+def find(node: dict[str, Any], kind: str, name: str) -> dict[str, Any] | None:
+    if node["kind"] == kind and node["name"] == name:
+        return node
+    for child in node["children"]:
+        found = find(child, kind, name)
+        if found:
+            return found
+    return None
+
+
+def result_for(results: list[dict[str, Any]], name: str) -> dict[str, Any]:
+    return next(r for r in results if r["entry"]["name"] == name)
+
+
+@pytest.mark.parametrize("text", [
+    "portal.example.com/app/login",
+    "https://PORTAL.example.com./app/login?x=1",
+    "https://portal.example.com:443/app/login",
+])
+def test_url_normalisation(text: str) -> None:
+    query = parse_url_query(text)
+    assert (query.host, query.path, query.ip) == ("portal.example.com", "/app/login", None)
+    assert query.port == (None if text.startswith("portal") else 443)
+
+
+def test_url_defaults() -> None:
+    assert parse_url_query("http://portal.example.com").port == 80
+    assert parse_url_query("http://portal.example.com").path == "/"
+    assert parse_url_query("https://portal.example.com/a?x=1").query == "x=1"
+    assert parse_url_query("203.0.113.10:443").ip == "203.0.113.10"
+
+
+def test_ipv6_literal() -> None:
+    query = parse_url_query("[2001:db8::10]:443")
+    assert (query.ip, query.port, query.host) == ("2001:db8::10", 443, None)
+
+
+@pytest.mark.parametrize("text", ["", "   ", "http://", "https://bad host/", "http://a:99999/"])
+def test_parse_rejects_garbage(text: str) -> None:
+    with pytest.raises(ValueError):
+        parse_url_query(text)
+
+
+def test_dns_match_walks_cs_policy_to_servers() -> None:
+    result = trace_url(estate(), parse_url_query("https://portal.example.com/app/login"),
+                       ["203.0.113.10"])
+    first = result.results[0]
+    assert first["entry"]["name"] == "cs_portal"
+    assert first["pair"] == "london-adc" and first["devices"] == ["adc-lon-01", "adc-lon-02"]
+    assert first["nodes_differ"] is False
+    assert {"type": "dns", "detail": "203.0.113.10"} in first["matched_by"]
+    chain = first["chain"]
+    assert "via" not in chain  # also matched by its own host rule, so not DNS-only
+    assert find(chain, "cs_policy", "pol_app")["verdict"] == "matches"
+    group = find(find(chain, "cs_policy", "pol_app"), "service_group", "sg_app")
+    members = {(m["name"], m["settings"]["ip"], m["settings"]["port"], m["settings"]["state"])
+               for m in group["children"]}
+    assert members == {("web01", "10.20.4.11", 8080, "ENABLED"),
+                       ("web02", "10.20.4.12", 8080, "DISABLED")}
+    assert group["settings"]["monitors"][0]["name"] == "mon_http"
+    assert find(chain, "cs_policy", "pol_api")["verdict"] == "shadowed"
+    default = find(chain, "default", "lb_default")
+    assert default["verdict"] == "not_reached" and default["children"] == []
+    assert find(chain, "responder_policy", "rs_legacy")["verdict"] == "no_match"
+    lb_app = find(chain, "lb_vserver", "lb_app")
+    assert lb_app["settings"]["lb_method"] == "ROUNDROBIN"
+    assert find(lb_app, "lb_vserver", "lb_app_dr")["role"] == "backup"
+    assert find(chain, "member", "web03")["settings"]["host"] == "web03.internal.example.com"
+    assert chain["settings"]["certkeys"] == [{"name": "wildcard.example.com", "sni": True}]
+
+
+def test_dns_only_match_is_labelled() -> None:
+    result = trace_url(estate(), parse_url_query("https://files.example.com/"), ["203.0.113.30"])
+    first = result.results[0]
+    assert first["entry"]["name"] == "lb_storefront" and first["chain"]["via"] == "dns"
+    assert first["matched_by"] == [{"type": "dns", "detail": "203.0.113.30"}]
+
+
+def test_first_match_wins_and_later_are_shadowed() -> None:
+    extra = ('add cs policy pol_all -rule true\n'
+             'bind cs vserver cs_portal -policyName pol_all -priority 120 -targetLBVserver lb_default\n')
+    chain = trace_url(estate(extra=extra), parse_url_query("https://portal.example.com/app/x"),
+                      ["203.0.113.10"]).results[0]["chain"]
+    shadowed = find(chain, "cs_policy", "pol_all")
+    assert shadowed["verdict"] == "shadowed" and shadowed["children"] == []
+
+
+def test_may_match_above_match_is_flagged() -> None:
+    extra = ('add cs policy pol_cookie -rule "HTTP.REQ.COOKIE(\\"beta\\").EXISTS" -action act_app\n'
+             'bind cs vserver cs_portal -policyName pol_cookie -priority 90\n')
+    chain = trace_url(estate(extra=extra), parse_url_query("https://portal.example.com/app/x"),
+                      ["203.0.113.10"]).results[0]["chain"]
+    flagged = find(chain, "cs_policy", "pol_cookie")
+    assert flagged["verdict"] == "may_take_precedence"
+    assert "COOKIE" in flagged["reason"]
+    assert find(flagged, "lb_vserver", "lb_app") is not None
+
+
+def test_responder_redirect_ends_the_path() -> None:
+    chain = trace_url(estate(), parse_url_query("https://portal.example.com/old/page"),
+                      ["203.0.113.10"]).results[0]["chain"]
+    responder = find(chain, "responder_policy", "rs_legacy")
+    assert responder["verdict"] == "answered"
+    assert responder["settings"]["target"] == "https://portal.example.com/app/"
+    assert find(chain, "cs_policy", "pol_app")["verdict"] == "not_reached"
+    assert find(chain, "default", "lb_default")["verdict"] == "not_reached"
+    assert find(chain, "lb_vserver", "lb_app") is None
+
+
+def test_default_applies_when_nothing_matches() -> None:
+    chain = trace_url(estate(), parse_url_query("https://portal.example.com/other"),
+                      ["203.0.113.10"]).results[0]["chain"]
+    default = find(chain, "default", "lb_default")
+    assert default["verdict"] == "default"
+    service = find(default, "service", "svc_static")
+    assert (service["settings"]["ip"], service["settings"]["port"]) == ("10.20.5.20", 80)
+    assert find(chain, "cs_policy", "pol_app")["verdict"] == "no_match"
+    # pol_api may match on a header: the default still applies when it does not
+    assert find(chain, "cs_policy", "pol_api")["verdict"] == "may_match"
+
+
+def test_non_addressable_vserver_is_not_an_entry_point() -> None:
+    assert trace_url(estate(), parse_url_query("0.0.0.0")).results == []
+
+
+def test_vip_search_by_ip_and_port() -> None:
+    result = trace_url(estate(), parse_url_query("203.0.113.30:443"))
+    assert [r["entry"]["name"] for r in result.results] == ["lb_storefront"]
+    assert result.results[0]["matched_by"] == [{"type": "vip", "detail": "203.0.113.30:443"}]
+    assert trace_url(estate(), parse_url_query("203.0.113.30:80")).results == []
+
+
+def test_gslb_domain_leads_to_site_vip_on_other_device() -> None:
+    result = trace_url(estate(), parse_url_query("https://portal.example.com/app/"))
+    gslb = result_for(result.results, "gslb_portal")
+    assert {"type": "gslb", "detail": "portal.example.com"} in gslb["matched_by"]
+    service = find(gslb["chain"], "gslb_service", "gs_nyc")
+    hop = service["children"][0]
+    assert (hop["kind"], hop["name"], hop["device"], hop["hop"]) == (
+        "lb_vserver", "lb_portal_nyc", "adc-nyc-01", True)
+    member = find(hop, "member", "nyc01")
+    assert (member["settings"]["ip"], member["settings"]["port"]) == ("10.40.1.11", 8080)
+
+
+def test_rule_mention_is_an_entry_point_without_dns() -> None:
+    result = trace_url(estate(), parse_url_query("https://portal.example.com/app/"))
+    portal = result_for(result.results, "cs_portal")
+    assert {"type": "rule", "detail": "pol_app"} in portal["matched_by"]
+
+
+def test_gateway_hops_into_storefront() -> None:
+    result = trace_url(estate(), parse_url_query("https://203.0.113.20/"))
+    chain = result.results[0]["chain"]
+    assert chain["name"] == "gw_citrix"
+    action = find(chain, "session_action", "sa_storefront")
+    hop = find(action, "lb_vserver", "lb_storefront")
+    assert hop["hop"] is True
+    assert {m["name"] for m in find(hop, "service_group", "sg_storefront")["children"]} == {
+        "sf01", "sf02"}
+    assert find(chain, "sta_server", "http://10.20.9.9") is not None
+
+
+def test_storefront_host_via_adc_dns_record() -> None:
+    result = trace_url(estate(), parse_url_query("https://storefront.example.com/Citrix/"))
+    first = result.results[0]
+    assert first["entry"]["name"] == "lb_storefront"
+    assert {"type": "dns_record", "detail": "storefront.example.com → 203.0.113.30"} in \
+        first["matched_by"]
+    names = [r["entry"]["name"] for r in result.results]
+    assert "gw_citrix" in names  # its session action points at this host
+
+
+def test_loops_and_depth_are_bounded() -> None:
+    loop = ("add lb vserver lb_loop HTTP 192.0.2.50 80\nadd service svc_loop 192.0.2.50 HTTP 80\n"
+            "bind lb vserver lb_loop svc_loop\n")
+    chain = trace_url(estate(extra=loop), parse_url_query("192.0.2.50:80")).results[0]["chain"]
+    service = find(chain, "service", "svc_loop")
+    assert service["children"][0]["loop"] is True
+    lines = []
+    for number in range(8):
+        lines += [f"add lb vserver lb_d{number} HTTP 192.0.2.{100 + number} 80",
+                  f"add service svc_d{number} 192.0.2.{101 + number} HTTP 80",
+                  f"bind lb vserver lb_d{number} svc_d{number}"]
+    deep = trace_url(estate(extra="\n".join(lines) + "\n"), parse_url_query("192.0.2.100:80"))
+    node = deep.results[0]["chain"]
+    hops = 0
+    while node["children"] and node["children"][0]["children"]:
+        node = node["children"][0]["children"][0]
+        hops += bool(node.get("hop"))
+    assert hops == MAX_HOPS
+    assert node["reason"] == "hop limit reached"
+
+
+def test_ha_nodes_that_differ_are_shown_separately() -> None:
+    changed = ESTATE_LON.replace("web01 8080", "web01 9090")
+    result = trace_url(estate(lon2=changed), parse_url_query("203.0.113.10:443"))
+    portals = [r for r in result.results if r["entry"]["name"] == "cs_portal"]
+    assert [r["devices"] for r in portals] == [["adc-lon-01"], ["adc-lon-02"]]
+    assert all(r["nodes_differ"] for r in portals)
+
+
+def test_certkey_name_matches_subdomains() -> None:
+    result = trace_url(estate(), parse_url_query("https://anything.example.com/"))
+    portal = result_for(result.results, "cs_portal")
+    assert portal["matched_by"] == [{"type": "certkey", "detail": "wildcard.example.com"}]
+
+
+def test_certkey_matches_are_dropped_when_stronger_matches_exist() -> None:
+    result = trace_url(estate(), parse_url_query("https://portal.example.com/app/"),
+                       ["203.0.113.10"])
+    assert all(m["type"] != "certkey" for r in result.results for m in r["matched_by"])
+
+
+def test_result_cap() -> None:
+    lines = [f"add lb vserver lb_many{n} HTTP 192.0.2.200 {1000 + n}" for n in range(205)]
+    result = trace_url(estate(extra="\n".join(lines) + "\n"), parse_url_query("192.0.2.200"))
+    assert len(result.results) == MAX_RESULTS and result.truncated is True
