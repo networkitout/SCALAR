@@ -1429,3 +1429,56 @@ def test_disabling_fim_is_a_coverage_reduction(setup) -> None:  # type: ignore[n
         "raised the file-integrity web-root walk interval from 600s to 900s",
         "lowered the file-integrity limits (max_entries)"]
     assert coverage_reductions(cfg, enabled) == []
+
+
+async def test_config_loop_indexes_each_snapshot(setup) -> None:  # type: ignore[no-untyped-def]
+    from scalar.trace.index import index_progress, load_objects
+
+    svc, fake, _sink = setup
+
+    def mutate(i: int) -> None:
+        if i == 2:  # after the baseline tick
+            fake.running = BASE + "add server web01 10.20.4.11\n"
+            fake.lastconfigchangedtime = "later"
+
+    stop_after(svc, 4, mutate)
+    await svc.config_loop(svc.cfg.devices[0])
+    device = svc.cfg.devices[0].name
+    assert index_progress(svc.db)[device].position == 2
+    assert [o.name for o in load_objects(svc.db, [device])[device]] == ["web01"]
+
+
+async def test_index_failure_does_not_stop_polling(setup, monkeypatch: pytest.MonkeyPatch) -> None:  # type: ignore[no-untyped-def]
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from scalar.trace.index import ConfigIndexer
+
+    svc, fake, sink = setup
+
+    def broken(self: ConfigIndexer, device: str) -> int:
+        raise SQLAlchemyError("index unavailable")
+
+    monkeypatch.setattr(ConfigIndexer, "sync", broken)
+
+    def mutate(i: int) -> None:
+        if i == 2:
+            fake.running = BASE + "add system user evil 0123456789abcdef0123 -encrypted\n"
+            fake.lastconfigchangedtime = "later"
+
+    stop_after(svc, 4, mutate)
+    await svc.config_loop(svc.cfg.devices[0])
+    await svc.deliver_pending()
+    assert "config-running" in [f.rule_id for f in sink.sent]
+    assert svc.health[svc.cfg.devices[0].name].failures == 0
+
+
+async def test_startup_creates_trace_tables(setup) -> None:  # type: ignore[no-untyped-def]
+    from sqlalchemy import inspect
+
+    from scalar.store.database import trace_objects, trace_progress
+
+    svc, _fake, _sink = setup
+    trace_objects.drop(svc.db.engine)
+    trace_progress.drop(svc.db.engine)
+    await svc._readiness()
+    assert {"trace_objects", "trace_progress"} <= set(inspect(svc.db.engine).get_table_names())

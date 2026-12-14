@@ -60,6 +60,7 @@ from scalar.secrets.vault import atomic_write
 from scalar.store.database import Database, PendingDelivery, SinkBacklog
 from scalar.store.findings_log import FindingsLog
 from scalar.store.snapshots import FileSnapshotStore
+from scalar.trace.index import ConfigIndexer
 from scalar.transport.nitro import AuthRejected, NitroClient, NitroError
 from scalar.transport.tls import PinMismatch
 
@@ -367,6 +368,7 @@ class Service:
         self.fim_monitors = {d.name: FimMonitor(d.name, self.store, cfg.defaults.fim)
                              for d in cfg.devices if d.fim.enabled}
         self.db = self.database or Database(cfg.database_url)
+        self.indexer = ConfigIndexer(self.store, self.db)
         if hasattr(self, "pipeline"):  # a reload: keep when ns.log last arrived
             self._remember_audit_feed(force=True)
         self.pipeline = SyslogPipeline(cfg, self.db, self.targets)
@@ -971,6 +973,7 @@ class Service:
                               audit_status=self.config_audit_status)
         interval = self.cfg.defaults.intervals.config_probe
         await self._sleep(random.uniform(0, min(interval, 30)))  # noqa: S311 - jitter only
+        await self._sync_index(d.name)  # catches up snapshots stored before this start
         # One long-lived NITRO session per device: logging in on every poll would flood the
         # audit log. The client re-logs in by itself when the session expires.
         client: NitroClient | None = None
@@ -990,6 +993,7 @@ class Service:
                                 await self.emit(f)
                             await asyncio.to_thread(poller.acknowledge)
                             self._ok(d)
+                    await self._sync_index(d.name)
                 except (OperationalError, InterfaceError, PoolTimeoutError) as exc:
                     # Database outage, not an appliance failure: the poller keeps its findings
                     # pending and re-emits them on the next tick.
@@ -1002,6 +1006,13 @@ class Service:
                     break
         finally:
             await _close_quietly(client)
+
+    async def _sync_index(self, device: str) -> None:
+        """Bring the traffic-trace index up to date; index trouble never fails a poll."""
+        try:
+            await asyncio.to_thread(self.indexer.sync, device)
+        except Exception as exc:  # noqa: BLE001 - the index is derived data; retried next tick
+            log.warning("%s: traffic-trace index not updated: %s", device, exc)
 
     async def fim_loop(self, d: Device) -> None:
         """File-integrity monitoring (collect/fim.py) for one opted-in device: Tier A on every
@@ -1313,6 +1324,7 @@ class Service:
                     raise ValueError(f"{device.name}: configure a valid SPKI pin before starting")
         _ = self.rt.provider.vault
         await asyncio.to_thread(self.db.check)
+        await asyncio.to_thread(self.db.ensure_trace_tables)
 
     async def run(self) -> None:
         with instance_lock(self.cfg.paths.state_dir / "daemon.lock"):
