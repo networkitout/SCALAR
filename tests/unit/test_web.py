@@ -402,6 +402,7 @@ def sign_in(client: TestClient) -> dict[str, str]:
         "/api/configurations/gateway",
         "/api/delivery",
         "/api/settings",
+        "/api/trace?direction=url&query=portal.example.com",
     ],
 )
 def test_monitoring_data_requires_authentication(web, endpoint: str) -> None:  # type: ignore[no-untyped-def]
@@ -917,3 +918,176 @@ def test_container_forwarded_ips_trust_egress_gateway(monkeypatch: pytest.Monkey
     assert container_forwarded_ips() == "127.0.0.1,::1,172.31.99.1"
     monkeypatch.delenv("SCALAR_EGRESS_SUBNET")
     assert container_forwarded_ips() == "127.0.0.1,::1,172.31.250.1"
+
+
+# ---- traffic trace ------------------------------------------------------------------------
+
+TRACE_DEVICES = ["adc-lon-01", "adc-lon-02", "adc-nyc-01"]
+
+
+async def fake_resolver(host: str) -> list[str]:
+    if host == "portal.example.com":
+        return ["203.0.113.10"]
+    raise LookupError(f"{host}: name does not resolve")
+
+
+async def failing_resolver(host: str) -> list[str]:
+    raise LookupError(f"{host}: lookup timed out")
+
+
+def trace_setup(tmp_path: Path, resolver=fake_resolver):  # type: ignore[no-untyped-def]
+    from scalar.trace.index import ConfigIndexer
+    from tests.unit.trace_fixtures import ESTATE_LON, ESTATE_NYC
+
+    cfg = Config.model_validate({
+        "paths": {"state_dir": str(tmp_path)},
+        "devices": [{"name": name, "nsip": f"192.0.2.{10 + n}"}
+                    for n, name in enumerate(TRACE_DEVICES)],
+        "ha_pairs": [{"name": "london-adc", "nodes": TRACE_DEVICES[:2]}],
+        "web": {"allowed_hosts": ["testserver"]},
+    })
+    database = Database(create_engine(f"sqlite:///{tmp_path / 'web.db'}"))
+    database.initialize()
+    store = FileSnapshotStore(tmp_path / "configs")
+    at = datetime(2026, 12, 1, tzinfo=UTC)
+    for name in TRACE_DEVICES:
+        store.put(name, "running", ESTATE_NYC if name == "adc-nyc-01" else ESTATE_LON, at=at)
+        ConfigIndexer(store, database).sync(name)
+    set_password(tmp_path / "web-users.json", "admin", PASSWORD)
+    return cfg, database, store, create_app(cfg, database, resolver=resolver)
+
+
+@pytest.fixture
+def trace_web(tmp_path: Path):  # type: ignore[no-untyped-def]
+    cfg, database, store, app = trace_setup(tmp_path)
+    with TestClient(app) as client:
+        yield client, cfg, database, store
+
+
+def trace(client: TestClient, query: str, direction: str = "url", **params: str):  # type: ignore[no-untyped-def]
+    return client.get("/api/trace", params={"direction": direction, "query": query, **params})
+
+
+@pytest.mark.parametrize("role", ["viewer", "operator", "admin"])
+def test_trace_is_available_to_every_role(trace_web, role: str) -> None:  # type: ignore[no-untyped-def]
+    client, cfg, _database, _store = trace_web
+    update_user(cfg.paths.state_dir / "web-users.json", "trace-user", password=PASSWORD, role=role)
+    assert client.post("/api/login", json={"username": "trace-user", "password": PASSWORD}
+                       ).status_code == 200
+    response = trace(client, "https://portal.example.com/app/login")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["results"][0]["entry"]["name"] == "cs_portal"
+    assert body["results"][0]["devices"] == ["adc-lon-01", "adc-lon-02"]
+
+
+@pytest.mark.parametrize("params,status", [
+    ({"direction": "bogus", "query": "a.example.com"}, 422),
+    ({"direction": "url", "query": ""}, 422),
+    ({"direction": "url", "query": "a" * 2049}, 422),
+    ({"direction": "url", "query": "http://"}, 422),
+    ({"direction": "server", "query": "10.0.0.0/33"}, 422),
+    ({"direction": "url", "query": "a.example.com", "device": "unknown"}, 404),
+    ({"direction": "url", "query": "a.example.com", "as_of": "yesterday"}, 422),
+])
+def test_trace_validation(trace_web, params: dict[str, str], status: int) -> None:  # type: ignore[no-untyped-def]
+    client, *_ = trace_web
+    sign_in(client)
+    response = client.get("/api/trace", params=params)
+    assert response.status_code == status
+    if status == 422 and params["direction"] != "bogus" and params["query"] and \
+            len(params["query"]) < 2049 and "as_of" not in params:
+        assert response.json()["detail"] == "Enter a URL, host name or IP address"
+
+
+def test_trace_dns_is_labelled(trace_web) -> None:  # type: ignore[no-untyped-def]
+    client, *_ = trace_web
+    sign_in(client)
+    body = trace(client, "https://portal.example.com/app/login").json()
+    assert body["dns"] == {"host": "portal.example.com", "addresses": ["203.0.113.10"],
+                           "error": None}
+
+
+def test_trace_dns_failure_is_reported_and_config_matches_remain(tmp_path: Path) -> None:
+    _cfg, _database, _store, app = trace_setup(tmp_path, failing_resolver)
+    with TestClient(app) as client:
+        sign_in(client)
+        body = trace(client, "https://portal.example.com/app/login").json()
+    assert "timed out" in body["dns"]["error"] and body["dns"]["addresses"] == []
+    names = {r["entry"]["name"] for r in body["results"]}
+    assert {"cs_portal", "gslb_portal"} <= names
+
+
+def test_trace_server_direction_and_redaction(trace_web) -> None:  # type: ignore[no-untyped-def]
+    client, *_ = trace_web
+    sign_in(client)
+    response = trace(client, "10.20.4.0/24", "server")
+    assert response.status_code == 200
+    assert "fixture-password" not in response.text
+    assert response.json()["results"][0]["entry"]["name"] == "cs_portal"
+    assert response.json()["dns"]["host"] is None
+
+
+def test_trace_device_filter_expands_to_the_pair(trace_web) -> None:  # type: ignore[no-untyped-def]
+    client, *_ = trace_web
+    sign_in(client)
+    body = trace(client, "10.40.1.11", "server", device="adc-lon-02").json()
+    assert [r["entry"]["name"] for r in body["results"]] == ["gslb_portal"]
+    assert body["results"][0]["devices"] == ["adc-lon-01", "adc-lon-02"]
+
+
+def test_trace_as_of_before_history_has_a_note(trace_web) -> None:  # type: ignore[no-untyped-def]
+    client, *_ = trace_web
+    sign_in(client)
+    body = trace(client, "203.0.113.10", as_of="2026-11-01T00:00:00").json()
+    assert body["results"] == []
+    assert "No configuration was recorded for adc-lon-01 at that time" in body["notes"]
+    assert body["as_of"].startswith("2026-11-01T00:00:00")
+
+
+def test_trace_reports_index_behind(trace_web) -> None:  # type: ignore[no-untyped-def]
+    client, _cfg, _database, store = trace_web
+    store.put("adc-lon-01", "running", "set ns hostName adc-lon-01\n")
+    sign_in(client)
+    index = trace(client, "203.0.113.10").json()["index"]
+    assert index["adc-lon-01"]["behind"] is True
+    assert index["adc-nyc-01"]["behind"] is False
+
+
+def test_trace_without_tables_is_503(trace_web) -> None:  # type: ignore[no-untyped-def]
+    from scalar.store.database import trace_objects
+
+    client, _cfg, database, _store = trace_web
+    trace_objects.drop(database.engine)
+    sign_in(client)
+    response = trace(client, "203.0.113.10")
+    assert response.status_code == 503
+    assert response.json()["detail"] == "PostgreSQL is unavailable or uninitialized"
+
+
+async def test_resolve_host_failure_is_a_lookup_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from scalar.trace.dns import resolve_host
+
+    async def broken(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        raise OSError("nodename nor servname provided")
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", broken)
+    with pytest.raises(LookupError):
+        await resolve_host("nothing.invalid")
+
+
+async def test_resolve_host_deduplicates(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import socket
+
+    from scalar.trace.dns import resolve_host
+
+    async def answers(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        return [(socket.AF_INET, 1, 6, "", ("203.0.113.10", 0)),
+                (socket.AF_INET, 2, 17, "", ("203.0.113.10", 0)),
+                (socket.AF_INET6, 1, 6, "", ("2001:db8::10", 0, 0, 0))]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", answers)
+    assert await resolve_host("portal.example.com") == ["203.0.113.10", "2001:db8::10"]

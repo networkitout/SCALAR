@@ -1,10 +1,12 @@
 """Authenticated, local-first monitoring API and packaged browser application."""
 
+import asyncio
 import hmac
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol
 from urllib.parse import urlsplit
@@ -24,6 +26,8 @@ from scalar.control import MAX_REQUEST, ControlClient, ControlError
 from scalar.detect.findings import Finding
 from scalar.detect.severity import Severity
 from scalar.store.database import Database
+from scalar.trace.dns import HostResolver, resolve_host
+from scalar.trace.resolve import ServerQuery, UrlQuery, parse_server_query, parse_url_query
 from scalar.web.auth import AuthenticationError, AuthStore, LoginThrottled, Session, load_users
 from scalar.web.data import WebData
 
@@ -52,7 +56,8 @@ class AdministrationClient(Protocol):
 
 def create_app(cfg: Config, database: Database | None = None, *, demo: bool = False,
                control: AdministrationClient | None = None,
-               auth_store: AuthStore | None = None) -> FastAPI:
+               auth_store: AuthStore | None = None,
+               resolver: HostResolver | None = None) -> FastAPI:
     if demo and (database is None or database.engine.dialect.name != "sqlite"):
         raise ValueError("demo mode requires an isolated SQLite database")
     store = database or Database(cfg.database_url)
@@ -61,6 +66,7 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
         cfg.paths.state_dir / "web-users.json", session_seconds=cfg.web.session_hours * 3600
     )
     administration = control or ControlClient(cfg.paths.control_socket)
+    lookup = resolver or resolve_host
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -296,6 +302,35 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
             raise HTTPException(404, "Device or snapshot not found") from None
         except (OSError, ValueError):
             raise HTTPException(503, "Configuration history is unavailable") from None
+
+    @app.get("/api/trace", dependencies=protected)
+    async def traffic_trace(
+        direction: Literal["url", "server"],
+        query: Annotated[str, Query(min_length=1, max_length=2048)],
+        as_of: datetime | None = None,
+        device: Annotated[str, Query(max_length=63)] = "",
+    ) -> dict[str, Any]:
+        try:
+            parsed: UrlQuery | ServerQuery = (parse_url_query(query) if direction == "url"
+                                              else parse_server_query(query))
+        except ValueError:
+            raise HTTPException(422, "Enter a URL, host name or IP address") from None
+        current = data
+        if device:
+            try:
+                current.cfg.device(device)
+            except KeyError:
+                raise HTTPException(404, "Device not found") from None
+        if as_of is not None and as_of.tzinfo is None:
+            as_of = as_of.replace(tzinfo=UTC)
+        dns: dict[str, Any] = {"host": parsed.host, "addresses": [], "error": None}
+        if parsed.host:
+            try:
+                dns["addresses"] = await lookup(parsed.host)
+            except LookupError as exc:
+                dns["error"] = str(exc)
+        return await asyncio.to_thread(current.trace, direction, parsed, text=query,
+                                       as_of=as_of, device=device, dns=dns)
 
     @app.get("/api/delivery", dependencies=protected)
     def delivery() -> dict[str, Any]:

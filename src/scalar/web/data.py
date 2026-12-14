@@ -18,6 +18,8 @@ from scalar.parse.nsconf import redact_config
 from scalar.redact import registry
 from scalar.store.database import Database, events, findings, outbox
 from scalar.store.snapshots import FileSnapshotStore
+from scalar.trace.index import index_progress, load_objects
+from scalar.trace.resolve import Estate, ServerQuery, UrlQuery, trace_server, trace_url
 
 
 class WebData:
@@ -259,6 +261,47 @@ class WebData:
                                for line in lines),
             }
         return result
+
+    def trace(self, direction: Literal["url", "server"], query: UrlQuery | ServerQuery, *,
+              text: str, as_of: datetime | None, device: str, dns: dict[str, Any]
+              ) -> dict[str, Any]:
+        """Search the traffic-trace index. All devices are walked (hops cross devices); a
+        device filter keeps the results whose entry point is on that device or its HA peer."""
+        names = [d.name for d in self.cfg.devices]
+        wanted = set(names)
+        if device:
+            self.cfg.device(device)
+            pair = self.cfg.pair_of(device)
+            wanted = set(pair.nodes) if pair else {device}
+        objects = load_objects(self.database, names, as_of)
+        pairs = {node: pair.name for pair in self.cfg.ha_pairs for node in pair.nodes}
+        estate = Estate(objects, pairs)
+        addresses = dns.get("addresses") or []
+        result = (trace_url(estate, query, addresses) if isinstance(query, UrlQuery)
+                  else trace_server(estate, query, addresses))
+        notes = []
+        for name in names:
+            if name in wanted and not objects[name]:
+                notes.append(f"No configuration was recorded for {name} at that time"
+                             if as_of else f"No indexed configuration for {name} yet")
+        progress = index_progress(self.database)
+        store = (FileSnapshotStore(self.cfg.paths.state_dir / "configs")
+                 if (self.cfg.paths.state_dir / "configs").exists() else None)
+        index = {}
+        for name in names:
+            done = progress.get(name)
+            recorded = len(store.history(name, "running")) if store else 0
+            index[name] = {"indexed_at": done.indexed_at.isoformat() if done else None,
+                           "position": done.position if done else 0,
+                           "behind": recorded > (done.position if done else 0)}
+        document = {
+            "query": text, "direction": direction,
+            "as_of": as_of.isoformat() if as_of else None, "dns": dns, "index": index,
+            "notes": notes, "truncated": result.truncated,
+            "results": [r for r in result.results if wanted & set(r["devices"])],
+        }
+        scrubbed: dict[str, Any] = registry.scrub_value(document)
+        return scrubbed
 
     def delivery(self) -> dict[str, Any]:
         """Configured sinks with their outbox backlog (Database.sink_backlog) and the
