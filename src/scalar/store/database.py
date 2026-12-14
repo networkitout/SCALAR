@@ -17,6 +17,7 @@ from sqlalchemy import (
     Column,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     MetaData,
     String,
@@ -106,6 +107,33 @@ hunt_runs = Table(
     Column("status", String(16), nullable=False),
     Column("finding_count", Integer, nullable=False, default=0),
     Column("document", JSON, nullable=False),
+)
+# Traffic trace (scalar.trace.index): every configuration object, one row per period in which
+# its redacted content stayed the same. valid_to is NULL while the object is current.
+trace_objects = Table(
+    "trace_objects", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("device", String(63), nullable=False),
+    Column("kind", String(32), nullable=False),
+    Column("name", Text, nullable=False),
+    Column("digest", String(64), nullable=False),
+    Column("ip", String(45), index=True),
+    Column("port", Integer),
+    Column("host", Text, index=True),
+    Column("document", JSON, nullable=False),
+    Column("valid_from", DateTime(timezone=True), nullable=False),
+    Column("valid_to", DateTime(timezone=True)),
+    Index("ix_trace_objects_device_valid_to", "device", "valid_to"),
+    Index("ix_trace_objects_device_kind_name", "device", "kind", "name"),
+)
+trace_progress = Table(
+    "trace_progress", metadata,
+    Column("device", String(63), primary_key=True),
+    Column("position", Integer, nullable=False),
+    Column("last_sha256", String(64), nullable=False),
+    Column("last_at", DateTime(timezone=True), nullable=False),
+    Column("indexed_at", DateTime(timezone=True), nullable=False),
+    Column("skipped_lines", Integer, nullable=False, default=0),
 )
 
 
@@ -210,6 +238,10 @@ class Database:
                 connection.execute(insert(schema_version).values(version=SCHEMA_VERSION))
             elif versions != [SCHEMA_VERSION]:
                 raise ValueError("unsupported database schema version")
+
+    def ensure_trace_tables(self) -> None:
+        """Create the traffic-trace tables when missing (additive; schema version unchanged)."""
+        metadata.create_all(self.engine, tables=[trace_objects, trace_progress])
 
     def check(self) -> None:
         with self.engine.connect() as connection:
