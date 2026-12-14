@@ -293,7 +293,7 @@ class WebData:
             recorded = len(store.history(name, "running")) if store else 0
             index[name] = {"indexed_at": done.indexed_at.isoformat() if done else None,
                            "position": done.position if done else 0,
-                           "behind": recorded > (done.position if done else 0)}
+                           "behind": recorded != (done.position if done else 0)}
         document = {
             "query": text, "direction": direction,
             "as_of": as_of.isoformat() if as_of else None, "dns": dns, "index": index,

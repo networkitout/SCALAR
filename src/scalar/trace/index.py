@@ -5,15 +5,20 @@ content is unchanged keep their row; changed or removed ones get ``valid_to`` se
 snapshot's time and changed or new ones get a fresh row from that time. Progress is stored as a
 position in the device's history (a configuration can return to an earlier hash), one
 transaction per snapshot, so an interrupted backfill resumes where it stopped.
+
+Each snapshot's transaction locks the device's progress row and checks the position again, so a
+second sync running at the same time (a reload during a backfill) skips work already done. If the
+history no longer holds the snapshot recorded at the stored position (a state directory restored
+from an older backup), the device's index is rebuilt from the history as it now stands.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import and_, insert, or_, select, update
+from sqlalchemy import and_, delete, insert, or_, select, update
 from sqlalchemy.engine import Connection
 
 from scalar.store.database import Database, trace_objects, trace_progress
@@ -42,25 +47,47 @@ class ConfigIndexer:
         self.store = store
         self.database = database
 
-    def sync(self, device: str) -> int:
-        """Index the device's snapshots not yet indexed; returns how many were indexed."""
+    def sync(self, device: str, should_stop: Callable[[], bool] | None = None) -> int:
+        """Index the device's snapshots not yet indexed; returns how many were indexed.
+
+        ``should_stop`` is checked before each snapshot, so a shutdown or reload waits for one
+        snapshot at most; the rest is picked up by the next sync."""
         history = self.store.history(device, KIND)
-        position = self._position(device)
+        position, last_sha256 = self._progress_row(device)
+        if position and (position > len(history)
+                         or history[position - 1].sha256 != last_sha256):
+            self._forget(device)
+            position = 0
+        indexed = 0
         for number, snapshot in enumerate(history[position:], start=position + 1):
-            self._index(device, snapshot, number)
-        return max(0, len(history) - position)
+            if should_stop is not None and should_stop():
+                break
+            if not self._index(device, snapshot, number):
+                break  # another sync got there first
+            indexed += 1
+        return indexed
 
-    def _position(self, device: str) -> int:
+    def _progress_row(self, device: str) -> tuple[int, str]:
         with self.database.engine.connect() as connection:
-            value = connection.scalar(select(trace_progress.c.position)
-                                      .where(trace_progress.c.device == device))
-        return int(value or 0)
+            row = connection.execute(select(trace_progress.c.position, trace_progress.c.last_sha256)
+                                     .where(trace_progress.c.device == device)).first()
+        return (int(row.position), str(row.last_sha256)) if row else (0, "")
 
-    def _index(self, device: str, snapshot: Snapshot, position: int) -> None:
+    def _forget(self, device: str) -> None:
+        with self.database.engine.begin() as connection:
+            connection.execute(delete(trace_objects).where(trace_objects.c.device == device))
+            connection.execute(delete(trace_progress).where(trace_progress.c.device == device))
+
+    def _index(self, device: str, snapshot: Snapshot, position: int) -> bool:
         extraction = extract_objects(self.store.content(snapshot.sha256))
         at = _utc(snapshot.at)
         wanted = {(o.kind, o.name): o for o in extraction.objects}
         with self.database.engine.begin() as connection:
+            done = connection.scalar(select(trace_progress.c.position)
+                                     .where(trace_progress.c.device == device)
+                                     .with_for_update())
+            if int(done or 0) != position - 1:
+                return False
             current = {(row.kind, row.name): (row.id, row.digest) for row in connection.execute(
                 select(trace_objects.c.id, trace_objects.c.kind, trace_objects.c.name,
                        trace_objects.c.digest)
@@ -79,6 +106,7 @@ class ConfigIndexer:
                 connection.execute(insert(trace_objects), added)
             self._progress(connection, device, IndexProgress(
                 position, snapshot.sha256, at, datetime.now(UTC), extraction.skipped))
+        return True
 
     @staticmethod
     def _progress(connection: Connection, device: str, progress: IndexProgress) -> None:

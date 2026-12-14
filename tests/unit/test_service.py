@@ -1443,6 +1443,7 @@ async def test_config_loop_indexes_each_snapshot(setup) -> None:  # type: ignore
 
     stop_after(svc, 4, mutate)
     await svc.config_loop(svc.cfg.devices[0])
+    await svc.index_idle()
     device = svc.cfg.devices[0].name
     assert index_progress(svc.db)[device].position == 2
     assert [o.name for o in load_objects(svc.db, [device])[device]] == ["web01"]
@@ -1482,3 +1483,55 @@ async def test_startup_creates_trace_tables(setup) -> None:  # type: ignore[no-u
     trace_progress.drop(svc.db.engine)
     await svc._readiness()
     assert {"trace_objects", "trace_progress"} <= set(inspect(svc.db.engine).get_table_names())
+
+
+async def test_slow_index_does_not_delay_polling(setup, monkeypatch: pytest.MonkeyPatch) -> None:  # type: ignore[no-untyped-def]
+    import threading
+
+    from scalar.trace.index import ConfigIndexer
+
+    svc, fake, _sink = setup
+    release = threading.Event()
+    threads: list[str] = []
+
+    def slow(self: ConfigIndexer, device: str, should_stop=None) -> int:  # type: ignore[no-untyped-def]
+        threads.append(threading.current_thread().name)
+        release.wait(5)
+        return 0
+
+    monkeypatch.setattr(ConfigIndexer, "sync", slow)
+    stop_after(svc, 3)
+    await asyncio.wait_for(svc.config_loop(svc.cfg.devices[0]), 3)  # polls while indexing waits
+    assert fake.requests, "the device was never polled"
+    release.set()
+    await svc.index_idle()
+    assert threads and all(name.startswith("scalar-trace-index") for name in threads)
+    assert len(threads) == 1  # one sync per device at a time, not one per tick
+
+
+async def test_index_stops_between_snapshots(tmp_path: Path) -> None:
+    from sqlalchemy import create_engine
+
+    from scalar.store.database import Database
+    from scalar.store.snapshots import FileSnapshotStore
+    from scalar.trace.index import ConfigIndexer
+
+    store = FileSnapshotStore(tmp_path / "configs")
+    for n in range(3):
+        store.put("adc", "running", f"add server s{n} 10.0.0.{n}\n")
+    database = Database(create_engine(f"sqlite:///{tmp_path / 'db.sqlite'}"))
+    database.initialize()
+    calls = iter([False, True])
+    assert ConfigIndexer(store, database).sync("adc", lambda: next(calls)) == 1
+
+
+async def test_indexing_resumes_after_stop(setup) -> None:  # type: ignore[no-untyped-def]
+    from scalar.trace.index import index_progress
+
+    svc, _fake, _sink = setup
+    device = svc.cfg.devices[0].name
+    await svc._stop_indexing()  # as at the end of a run, before a readiness retry
+    svc.store.put(device, "running", BASE)
+    svc._schedule_index(device)
+    await svc.index_idle()
+    assert index_progress(svc.db)[device].position == 1

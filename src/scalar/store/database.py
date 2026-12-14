@@ -32,6 +32,7 @@ from sqlalchemy import (
     insert,
     or_,
     select,
+    text,
     update,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -125,6 +126,10 @@ trace_objects = Table(
     Column("valid_to", DateTime(timezone=True)),
     Index("ix_trace_objects_device_valid_to", "device", "valid_to"),
     Index("ix_trace_objects_device_kind_name", "device", "kind", "name"),
+    # One current row per object: a racing second sync fails and rolls back instead of
+    # leaving a duplicate that would never be closed.
+    Index("ux_trace_objects_current", "device", "kind", "name", unique=True,
+          postgresql_where=text("valid_to IS NULL"), sqlite_where=text("valid_to IS NULL")),
 )
 trace_progress = Table(
     "trace_progress", metadata,

@@ -16,8 +16,10 @@ import logging
 import os
 import random
 import signal
+import threading
 from collections import Counter, OrderedDict, deque
 from collections.abc import Collection, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -350,6 +352,12 @@ class Service:
         if control_state.exists():
             self.paused = bool(json.loads(control_state.read_bytes()).get("paused"))
         self._audit_seen = self._load_audit_seen()
+        # Traffic-trace indexing runs on its own thread, one device at a time, so a long backfill
+        # neither delays polling nor takes threads from the shared default executor. The
+        # executor outlives reloads, so an old sync finishes before a new one starts.
+        self._index_executor = ThreadPoolExecutor(max_workers=1,
+                                                  thread_name_prefix="scalar-trace-index")
+        self._index_tasks: dict[str, asyncio.Task[None]] = {}
         self._configure()
 
     def _configure(self) -> None:
@@ -369,6 +377,7 @@ class Service:
                              for d in cfg.devices if d.fim.enabled}
         self.db = self.database or Database(cfg.database_url)
         self.indexer = ConfigIndexer(self.store, self.db)
+        self._index_stop = threading.Event()
         if hasattr(self, "pipeline"):  # a reload: keep when ns.log last arrived
             self._remember_audit_feed(force=True)
         self.pipeline = SyslogPipeline(cfg, self.db, self.targets)
@@ -973,7 +982,7 @@ class Service:
                               audit_status=self.config_audit_status)
         interval = self.cfg.defaults.intervals.config_probe
         await self._sleep(random.uniform(0, min(interval, 30)))  # noqa: S311 - jitter only
-        await self._sync_index(d.name)  # catches up snapshots stored before this start
+        self._schedule_index(d.name)  # catches up snapshots stored before this start
         # One long-lived NITRO session per device: logging in on every poll would flood the
         # audit log. The client re-logs in by itself when the session expires.
         client: NitroClient | None = None
@@ -993,7 +1002,7 @@ class Service:
                                 await self.emit(f)
                             await asyncio.to_thread(poller.acknowledge)
                             self._ok(d)
-                    await self._sync_index(d.name)
+                    self._schedule_index(d.name)
                 except (OperationalError, InterfaceError, PoolTimeoutError) as exc:
                     # Database outage, not an appliance failure: the poller keeps its findings
                     # pending and re-emits them on the next tick.
@@ -1007,12 +1016,31 @@ class Service:
         finally:
             await _close_quietly(client)
 
-    async def _sync_index(self, device: str) -> None:
-        """Bring the traffic-trace index up to date; index trouble never fails a poll."""
+    def _schedule_index(self, device: str) -> None:
+        """Bring the traffic-trace index up to date in the background; at most one sync per
+        device is queued, and index trouble never fails or delays a poll."""
+        running = self._index_tasks.get(device)
+        if running is None or running.done():
+            self._index_tasks[device] = asyncio.create_task(self._index_device(device),
+                                                            name=f"trace-index-{device}")
+
+    async def _index_device(self, device: str) -> None:
+        indexer, stop = self.indexer, self._index_stop
         try:
-            await asyncio.to_thread(self.indexer.sync, device)
+            await asyncio.get_running_loop().run_in_executor(
+                self._index_executor, indexer.sync, device, stop.is_set)
         except Exception as exc:  # noqa: BLE001 - the index is derived data; retried next tick
             log.warning("%s: traffic-trace index not updated: %s", device, exc)
+
+    async def index_idle(self) -> None:
+        """Wait for queued index syncs (tests, and before the database is closed)."""
+        await asyncio.gather(*self._index_tasks.values(), return_exceptions=True)
+
+    async def _stop_indexing(self) -> None:
+        self._index_stop.set()  # a running sync stops after its current snapshot
+        await self.index_idle()
+        self._index_tasks.clear()
+        self._index_stop = threading.Event()  # a readiness retry starts indexing again
 
     async def fim_loop(self, d: Device) -> None:
         """File-integrity monitoring (collect/fim.py) for one opted-in device: Tier A on every
@@ -1397,6 +1425,7 @@ class Service:
                     for task in [*control_tasks, *tasks]:
                         task.cancel()
                     await asyncio.gather(*control_tasks, *tasks, return_exceptions=True)
+                    await self._stop_indexing()
                     await asyncio.to_thread(self.pipeline.wait_idle)
                 if self._stop.is_set():
                     break

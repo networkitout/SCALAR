@@ -1126,3 +1126,14 @@ def test_packaged_ui_has_trace_page() -> None:
     assert "Traffic trace" in html
     script = (static / "app.js").read_text()
     assert "renderTrace" in script and "trace: renderTrace" in script
+
+
+def test_trace_reports_index_behind_when_history_shrank(trace_web) -> None:  # type: ignore[no-untyped-def]
+    client, _cfg, _database, store = trace_web
+    store.put("adc-lon-01", "running", "set ns hostName adc-lon-01\n")
+    from scalar.trace.index import ConfigIndexer
+    ConfigIndexer(store, _database).sync("adc-lon-01")
+    path = store.root / "index" / "adc-lon-01.running.jsonl"
+    path.write_text(path.read_text().splitlines()[0] + "\n")  # restored from an older backup
+    sign_in(client)
+    assert trace(client, "203.0.113.10").json()["index"]["adc-lon-01"]["behind"] is True

@@ -149,3 +149,60 @@ def test_saved_snapshots_are_ignored(env: Any) -> None:
     store.put("adc", "saved", TWO, at=T1)
     assert indexer.sync("adc") == 0
     assert load_objects(database, ["adc"]) == {"adc": []}
+
+
+def shrink_history(tmp_store: FileSnapshotStore, device: str, keep: int) -> None:
+    """Simulate a state directory restored from an older backup."""
+    path = tmp_store.root / "index" / f"{device}.running.jsonl"
+    path.write_text("\n".join(path.read_text().splitlines()[:keep]) + "\n")
+
+
+def test_shrunken_history_is_rebuilt_and_new_snapshots_indexed(env: Any) -> None:
+    store, database, indexer = env
+    for text, at in ((ONE, T1), (TWO, T2), (THREE, T3)):
+        store.put("adc", "running", text, at=at)
+    indexer.sync("adc")
+    shrink_history(store, "adc", 1)
+    newest = ESTATE_LON.replace("web01 8080", "web01 7070")
+    store.put("adc", "running", newest, at=T3 + timedelta(days=1))
+    assert indexer.sync("adc") == 2  # rebuilt from the history as it now stands
+    assert members(database, None) == {"web01:7070", "web02:8080"}
+    assert members(database, T2 + timedelta(hours=1)) == {"web01:8080"}  # T2 is gone
+    assert index_progress(database)["adc"].position == 2
+
+
+def test_replaced_history_entry_triggers_rebuild(env: Any) -> None:
+    store, database, indexer = env
+    store.put("adc", "running", ONE, at=T1)
+    store.put("adc", "running", TWO, at=T2)
+    indexer.sync("adc")
+    shrink_history(store, "adc", 1)
+    store.put("adc", "running", THREE, at=T3)  # same length as before, different snapshot
+    assert indexer.sync("adc") == 2
+    assert members(database, None) == {"web01:9090", "web02:8080"}
+
+
+def test_stale_position_does_not_index_twice(env: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, database, indexer = env
+    store.put("adc", "running", ONE, at=T1)
+    store.put("adc", "running", TWO, at=T2)
+    indexer.sync("adc")
+    before = index_progress(database)["adc"]
+    late = ConfigIndexer(store, database)  # a second sync that read the position too early
+    monkeypatch.setattr(late, "_progress_row", lambda device: (1, store.history(
+        "adc", "running")[0].sha256))
+    assert late.sync("adc") == 0
+    assert index_progress(database)["adc"] == before
+
+
+def test_only_one_current_row_per_object(env: Any) -> None:
+    from sqlalchemy import insert
+    from sqlalchemy.exc import IntegrityError
+
+    store, database, indexer = env
+    store.put("adc", "running", ONE, at=T1)
+    indexer.sync("adc")
+    row = {"device": "adc", "kind": "server", "name": "web01", "digest": "0" * 64,
+           "document": {}, "valid_from": T2, "valid_to": None}
+    with pytest.raises(IntegrityError), database.engine.begin() as connection:
+        connection.execute(insert(trace_objects), [row])
