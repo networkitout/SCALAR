@@ -481,7 +481,9 @@ function traceCsv(data) {
 async function renderTrace() {
   const devices = state.overview.devices;
   const data = traceView.result;
-  const exports = [element("button", { class: "secondary-button", disabled: !data?.results.length, onclick: () => download(`trace-${data.direction}.json`, JSON.stringify(data, null, 2)) }, [icon("file-json"), "JSON"]), element("button", { class: "secondary-button", disabled: !data?.results.length, onclick: () => download(`trace-${data.direction}.csv`, traceCsv(data)) }, [icon("sheet"), "CSV"])];
+  // The handlers read the cached result when clicked: on a fresh search it arrives after render.
+  const exportResult = (kind) => { const current = traceView.result; if (!current?.results.length) return; download(`trace-${current.direction}.${kind}`, kind === "json" ? JSON.stringify(current, null, 2) : traceCsv(current)); };
+  const exports = [element("button", { class: "secondary-button", disabled: !data?.results.length, onclick: () => exportResult("json") }, [icon("file-json"), "JSON"]), element("button", { class: "secondary-button", disabled: !data?.results.length, onclick: () => exportResult("csv") }, [icon("sheet"), "CSV"])];
   const root = element("div", {}, [heading("Traffic trace", "Find what serves a URL, or every URL that reaches a back-end server", exports)]);
   const input = element("input", { type: "search", id: "trace-query", name: "query", placeholder: traceHints[traceView.direction][0], "aria-label": traceView.direction === "url" ? "URL, host name or VIP" : "Server address, subnet, host or name", value: traceView.query, maxlength: "2048", required: true, autocomplete: "off", spellcheck: "false" });
   const asOf = element("input", { type: "datetime-local", id: "trace-as-of", "aria-label": "As of (local time)", value: traceView.asOf, onchange: (event) => { traceView.asOf = event.target.value; if (traceView.query) search(); } });
@@ -499,6 +501,7 @@ async function renderTrace() {
   }
   let result = data;
   if (!result) {
+    const sent = JSON.stringify([traceView.direction, traceView.query, traceView.asOf, traceView.device]);
     const params = new URLSearchParams({ direction: traceView.direction, query: traceView.query });
     if (traceView.asOf) params.set("as_of", new Date(traceView.asOf).toISOString());
     if (traceView.device) params.set("device", traceView.device);
@@ -508,6 +511,8 @@ async function renderTrace() {
       root.append(notice(error.message, error.status !== 422));
       return root;
     }
+    // A slow answer to an earlier search (a DNS timeout, say) must not replace a newer one.
+    if (sent !== JSON.stringify([traceView.direction, traceView.query, traceView.asOf, traceView.device])) return root;
     traceView.result = result;
     root.querySelectorAll(".page-heading .secondary-button").forEach((button) => { button.disabled = !result.results.length; });
   }
