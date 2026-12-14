@@ -7,7 +7,9 @@ from scalar.trace.resolve import (
     MAX_HOPS,
     MAX_RESULTS,
     Estate,
+    parse_server_query,
     parse_url_query,
+    trace_server,
     trace_url,
 )
 from tests.unit.trace_fixtures import ESTATE_LON, ESTATE_NYC
@@ -238,3 +240,104 @@ def test_result_cap() -> None:
     lines = [f"add lb vserver lb_many{n} HTTP 192.0.2.200 {1000 + n}" for n in range(205)]
     result = trace_url(estate(extra="\n".join(lines) + "\n"), parse_url_query("192.0.2.200"))
     assert len(result.results) == MAX_RESULTS and result.truncated is True
+
+
+# ---- server direction ---------------------------------------------------------------------
+
+
+def targets(node: dict[str, Any]) -> list[dict[str, Any]]:
+    found = [node] if node.get("target") else []
+    for child in node["children"]:
+        found += targets(child)
+    return found
+
+
+def names(result: Any) -> list[str]:
+    return [r["entry"]["name"] for r in result.results]
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("10.20.4.11", ("10.20.4.11/32", None, None, None)),
+    ("10.20.4.0/24", ("10.20.4.0/24", None, None, None)),
+    ("10.20.4.11:8080", ("10.20.4.11/32", None, None, 8080)),
+    ("[2001:db8::5]:80", ("2001:db8::5/128", None, None, 80)),
+    ("web03", (None, "web03", "web03", None)),
+    ("WEB03.internal.example.com:8080", (None, "web03.internal.example.com",
+                                         "WEB03.internal.example.com", 8080)),
+])
+def test_parse_server_query(text: str, expected: tuple[Any, ...]) -> None:
+    query = parse_server_query(text)
+    network = str(query.network) if query.network else None
+    assert (network, query.host, query.name, query.port) == expected
+
+
+@pytest.mark.parametrize("text", ["", "a b", "10.0.0.0/33", "host:port", "-bad-"])
+def test_parse_server_query_rejects_garbage(text: str) -> None:
+    with pytest.raises(ValueError):
+        parse_server_query(text)
+
+
+def test_server_ip_finds_cs_entry_and_conditions() -> None:
+    result = trace_server(estate(), parse_server_query("10.20.4.11"))
+    assert names(result) == ["cs_portal"]
+    portal = result.results[0]
+    assert portal["devices"] == ["adc-lon-01", "adc-lon-02"]
+    rules = [m["detail"] for m in portal["matched_by"] if m["type"] == "rule"]
+    assert any("portal.example.com" in rule for rule in rules)
+    assert {"type": "certkey", "detail": "wildcard.example.com"} in portal["matched_by"]
+    # pol_app and pol_api both route to lb_app, so web01 is reached along two branches
+    assert {(t["kind"], t["name"]) for t in targets(portal["chain"])} == {("member", "web01")}
+    assert len(targets(find(portal["chain"], "cs_policy", "pol_app"))) == 1
+    assert find(portal["chain"], "service_group", "sg_storefront") is None  # pruned
+
+
+def test_cidr_finds_all_members() -> None:
+    result = trace_server(estate(), parse_server_query("10.20.4.0/24"))
+    assert {t["name"] for t in targets(result.results[0]["chain"])} == {"web01", "web02"}
+
+
+def test_port_filters() -> None:
+    assert trace_server(estate(), parse_server_query("10.20.4.11:9999")).results == []
+    assert trace_server(estate(), parse_server_query("10.20.4.11:8080")).results != []
+
+
+@pytest.mark.parametrize("text", ["web03", "web03.internal.example.com"])
+def test_fqdn_server_by_name_and_domain(text: str) -> None:
+    result = trace_server(estate(), parse_server_query(text))
+    assert names(result) == ["cs_portal"]
+    backup = find(result.results[0]["chain"], "lb_vserver", "lb_app_dr")
+    assert backup["role"] == "backup" and targets(backup)[0]["name"] == "web03"
+
+
+def test_literal_ip_service_is_one_backend() -> None:
+    result = trace_server(estate(), parse_server_query("10.20.5.20"))
+    found = targets(result.results[0]["chain"])
+    assert [(t["kind"], t["name"]) for t in found] == [("service", "svc_static")]
+    assert {"type": "default", "detail": "lb_default"} in result.results[0]["matched_by"]
+
+
+def test_dns_resolved_server() -> None:
+    result = trace_server(estate(), parse_server_query("files.example.com"), ["10.20.4.12"])
+    found = targets(result.results[0]["chain"])
+    assert {(t["name"], t["via"]) for t in found} == {("web02", "dns")}
+
+
+def test_indirect_reach_through_hops() -> None:
+    result = trace_server(estate(), parse_server_query("10.40.1.11"))
+    assert sorted(names(result)) == ["gslb_portal", "lb_portal_nyc"]
+    gslb = next(r for r in result.results if r["entry"]["name"] == "gslb_portal")
+    assert {"type": "gslb", "detail": "portal.example.com"} in gslb["matched_by"]
+    assert find(gslb["chain"], "lb_vserver", "lb_portal_nyc")["hop"] is True
+
+
+def test_gateway_sta_reaches_server() -> None:
+    result = trace_server(estate(), parse_server_query("10.20.9.9"))
+    assert names(result) == ["gw_citrix"]
+    assert targets(result.results[0]["chain"])[0]["kind"] == "sta_server"
+
+
+def test_storefront_reached_through_gateway() -> None:
+    result = trace_server(estate(), parse_server_query("10.20.8.11"))
+    assert sorted(names(result)) == ["gw_citrix", "lb_storefront"]
+    storefront = next(r for r in result.results if r["entry"]["name"] == "lb_storefront")
+    assert {"type": "dns_record", "detail": "storefront.example.com"} in storefront["matched_by"]

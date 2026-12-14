@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -26,7 +26,8 @@ ENDING_RESPONDERS = frozenset({"redirect", "respondwith", "respondwithhtmlpage",
 _HOST = re.compile(r"^[a-z0-9_*]([a-z0-9_*-]*[a-z0-9_*])?(\.[a-z0-9_*]([a-z0-9_*-]*[a-z0-9_*])?)*$")
 # Match strength: configuration-resolved addresses first, then mentions, then certificates.
 _RANK = {"vip": 0, "dns": 0, "dns_record": 0, "gslb": 0, "rule": 1, "session_url": 1,
-         "redirect_url": 1, "certkey": 2}
+         "redirect_url": 1, "default": 1, "certkey": 2}
+Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +44,14 @@ class UrlQuery:
     path: str
     query: str
     scheme: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ServerQuery:
+    network: Network | None
+    host: str | None
+    name: str | None
+    port: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +90,36 @@ def parse_url_query(text: str) -> UrlQuery:
     host = None if ip else _normal_host(hostname)
     return UrlQuery(host, str(ipaddress.ip_address(ip)) if ip else None, port,
                     parts.path or "/", parts.query, scheme)
+
+
+def parse_server_query(text: str) -> ServerQuery:
+    """Parse an IP, CIDR, host name or server object name, each optionally with :port."""
+    text = text.strip()
+    if not text or any(c.isspace() for c in text):
+        raise ValueError("empty or contains spaces")
+    port: int | None = None
+    body = text
+    if text.startswith("["):
+        end = text.find("]")
+        if end < 0:
+            raise ValueError("unterminated IPv6 literal")
+        body, rest = text[1:end], text[end + 1:]
+        if rest:
+            if not rest.startswith(":"):
+                raise ValueError("unexpected text after IPv6 literal")
+            port = _port(rest[1:])
+    elif text.count(":") == 1:
+        body, port_text = text.split(":")
+        port = _port(port_text)
+    if "/" in body or is_ip(body):
+        return ServerQuery(ipaddress.ip_network(body, strict=False), None, None, port)
+    return ServerQuery(None, _normal_host(body), body, port)
+
+
+def _port(text: str) -> int:
+    if not text.isdigit() or not 0 < int(text) < 65536:
+        raise ValueError("invalid port")
+    return int(text)
 
 
 def _url_parts(url: str) -> tuple[str | None, str | None, int, Request]:
@@ -129,7 +168,9 @@ def _node(kind: str, name: str, device: str, settings: dict[str, Any] | None = N
 
 
 class _Walker:
-    def __init__(self, estate: Estate) -> None:
+    def __init__(self, estate: Estate,
+                 target: Callable[[dict[str, Any]], str | None] | None = None) -> None:
+        self.target = target
         self.devices = {name: _Device(name, objects) for name, objects in estate.objects.items()}
         self.vips: dict[tuple[str, int], list[tuple[str, TraceObject]]] = {}
         for device in self.devices.values():
@@ -157,6 +198,16 @@ class _Walker:
         if d.get("other_policies"):
             settings["other_policies"] = [p["policy"] for p in d["other_policies"]]
         return settings
+
+    def _mark(self, node: dict[str, Any]) -> dict[str, Any]:
+        """Flag a back-end node that is the searched server (server direction)."""
+        if self.target is not None:
+            how = self.target(node)
+            if how is not None:
+                node["target"] = True
+                if how == "dns":
+                    node["via"] = "dns"
+        return node
 
     # ---- hops -----------------------------------------------------------------------------
 
@@ -346,9 +397,9 @@ class _Walker:
             members = []
             for member in group.document["members"]:
                 settings = {k: member[k] for k in ("ip", "host", "port", "weight", "state")}
-                members.append(_node("member", member["server"], device.name, settings,
-                                     self._hop(member["ip"], member["port"], device.name,
-                                               request, path, hops)))
+                members.append(self._mark(_node(
+                    "member", member["server"], device.name, settings,
+                    self._hop(member["ip"], member["port"], device.name, request, path, hops))))
             nodes.append(_node("service_group", name, device.name, {
                 "protocol": group.document["protocol"], "state": group.document["state"],
                 "monitors": self._monitors(device, group.document["monitors"])}, members))
@@ -361,9 +412,9 @@ class _Walker:
             settings = {"server": d["server"], "ip": d.get("ip"), "host": d.get("host"),
                         "port": d["port"], "protocol": d["protocol"], "state": d["state"],
                         "monitors": self._monitors(device, d["monitors"])}
-            nodes.append(_node("service", name, device.name, settings,
-                               self._hop(d.get("ip"), d["port"], device.name, request, path,
-                                         hops)))
+            nodes.append(self._mark(_node("service", name, device.name, settings,
+                                          self._hop(d.get("ip"), d["port"], device.name,
+                                                    request, path, hops))))
         backup = obj.document.get("backup")
         if backup:
             for node in self._lb_target(device, backup, request, path, hops):
@@ -396,8 +447,10 @@ class _Walker:
                                {"priority": binding["priority"],
                                 "rule": policy.document["rule"]}, children))
         for url in obj.document["sta_servers"]:
-            nodes.append(_node("sta_server", url, device.name, {"url": url},
-                               self._url_hops(url, device.name, path, hops)))
+            host, ip, port, _ = _url_parts(url)
+            nodes.append(self._mark(_node("sta_server", url, device.name,
+                                          {"url": url, "ip": ip, "host": host, "port": port},
+                                          self._url_hops(url, device.name, path, hops))))
         return nodes
 
     def _gslb(self, device: _Device, obj: TraceObject, request: Request | None,
@@ -410,9 +463,10 @@ class _Walker:
             d = service.document
             children = self._hop(d["server_ip"], d["port"], device.name, request, path, hops)
             if not children:
-                children = [_node("external", f"{d['server_ip']}:{d['port']}", device.name,
-                                  {"ip": d["server_ip"], "port": d["port"]},
-                                  reason="not on a monitored appliance")]
+                children = [self._mark(_node(
+                    "external", f"{d['server_ip']}:{d['port']}", device.name,
+                    {"ip": d["server_ip"], "port": d["port"]},
+                    reason="not on a monitored appliance"))]
             nodes.append(_node("gslb_service", name, device.name,
                                {k: d[k] for k in ("server_ip", "port", "protocol", "site",
                                                   "state")}, children))
@@ -459,7 +513,7 @@ def _group(estate: Estate, found: list[tuple[str, TraceObject, list[dict[str, st
                           "port": obj.port, "protocol": obj.document.get("protocol")},
                 "matched_by": matched, "chain": chain,
             })
-    results.sort(key=lambda r: (min(_RANK[m["type"]] for m in r["matched_by"]),
+    results.sort(key=lambda r: (min((_RANK[m["type"]] for m in r["matched_by"]), default=0),
                                 r["devices"][0], r["entry"]["kind"], r["entry"]["name"]))
     return results
 
@@ -539,5 +593,84 @@ def trace_url(estate: Estate, query: UrlQuery, dns_addresses: Sequence[str] = ()
                 m["type"] in ("dns", "certkey") for m in matches):
             chain["via"] = "dns"
         found.append((owner, obj, matches, chain))
+    results = _group(estate, found)
+    return TraceResult(results[:MAX_RESULTS], len(results) > MAX_RESULTS)
+
+
+# ---- server direction ---------------------------------------------------------------------
+
+
+def _target_test(query: ServerQuery, dns_addresses: Sequence[str]
+                 ) -> Callable[[dict[str, Any]], str | None]:
+    resolved = {str(ipaddress.ip_address(a)) for a in dns_addresses if is_ip(a)}
+
+    def test(node: dict[str, Any]) -> str | None:
+        settings = node["settings"]
+        if query.port is not None and settings.get("port") != query.port:
+            return None
+        ip = settings.get("ip")
+        if query.network is not None and is_ip(ip) and \
+                ipaddress.ip_address(ip) in query.network:
+            return "config"
+        if query.host and (settings.get("host") or "").lower().rstrip(".") == query.host:
+            return "config"
+        if query.name and query.name in (node["name"], settings.get("server")):
+            return "config"
+        if ip in resolved:
+            return "dns"
+        return None
+
+    return test
+
+
+def _prune(node: dict[str, Any]) -> dict[str, Any] | None:
+    if node.get("target"):
+        return node
+    kept = [child for child in (_prune(c) for c in node["children"]) if child is not None]
+    return {**node, "children": kept} if kept else None
+
+
+def _conditions(node: dict[str, Any]) -> list[dict[str, str]]:
+    """URL conditions on the pruned paths: CS rules and defaults that lead to the server."""
+    found: list[dict[str, str]] = []
+    if node["kind"] == "cs_policy":
+        settings = node["settings"]
+        detail = settings.get("rule") or " ".join(
+            str(settings[k]) for k in ("domain", "url") if settings.get(k)) or node["name"]
+        found.append({"type": "rule", "detail": detail})
+    elif node["kind"] == "default":
+        found.append({"type": "default", "detail": node["name"]})
+    for child in node["children"]:
+        found += [m for m in _conditions(child) if m not in found]
+    return found
+
+
+def _known_hosts(walker: _Walker, device: str, obj: TraceObject) -> list[dict[str, str]]:
+    found: list[dict[str, str]] = []
+    if obj.kind == "gslb_vserver":
+        found += [{"type": "gslb", "detail": domain} for domain in obj.document["domains"]]
+    for other in walker.devices.values():
+        for record in other.of_kind("dns_record"):
+            if obj.ip and obj.ip in record.document["addresses"]:
+                match = {"type": "dns_record", "detail": record.name}
+                if match not in found:
+                    found.append(match)
+    found += [{"type": "certkey", "detail": c["name"]} for c in obj.document.get("certkeys", [])]
+    return found
+
+
+def trace_server(estate: Estate, query: ServerQuery,
+                 dns_addresses: Sequence[str] = ()) -> TraceResult:
+    walker = _Walker(estate, _target_test(query, dns_addresses))
+    found = []
+    for device in walker.devices.values():
+        entries = [o for o in device.of_kind(*VSERVER_KINDS) if o.ip and o.port]
+        entries += device.of_kind("gslb_vserver")
+        for obj in entries:
+            chain = _prune(walker.vserver(device.name, obj, None))
+            if chain is None:
+                continue
+            matched = _conditions(chain) + _known_hosts(walker, device.name, obj)
+            found.append((device.name, obj, matched, chain))
     results = _group(estate, found)
     return TraceResult(results[:MAX_RESULTS], len(results) > MAX_RESULTS)
