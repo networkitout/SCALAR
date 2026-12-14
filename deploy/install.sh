@@ -80,7 +80,7 @@ preflight() {
         echo "Ubuntu 22.04 ships systemd 249 and Python 3.10; upgrade the host to 24.04" \
              "(sudo do-release-upgrade) and run this installer again." >&2
         echo "Or run SCALAR in Docker on this host instead (docker compose up -d);" \
-             "see README.md, \"Quick start: Docker\"." >&2
+             "see README.md, \"Install with Docker\"." >&2
     fi
     exit 1
 }
@@ -192,32 +192,35 @@ verify_installation
 
 cat <<'EOF'
 
-Installed and verified, but not started. Next steps (see README.md):
-    1. Edit /etc/scalar/config.yaml and scalar.service.d/egress.conf
+Installed and verified, but not started. Next steps (README.md, "Install on Ubuntu 24.04"):
+    1. Edit /etc/scalar/config.yaml: your devices, HA pairs and notification destinations
+       sudo scalar config validate
     2. sudo scalar bootstrap --escrow-out /root/scalar-escrow.json
        Move the escrow file offline, then remove the server copy.
-    3. sudo scalar device pin <nsip>             -> verify and save spki_pin
-    4. sudo scalar snippets <device> --server-ip <this-server>
+    3. sudo scalar device pin <nsip>             -> verify, then paste spki_pin into config.yaml
+    4. sudo scalar device allow-network          (lets the service reach the appliances)
+    5. Add notification destinations to /etc/systemd/system/scalar.service.d/egress.conf
+    6. sudo scalar snippets <device> --server-ip <this-server>
        Review and apply the printed commands on the NetScaler.
-    5. sudo scalar cred set sc_nitro
+    7. sudo scalar cred set sc_nitro
        sudo scalar cred test sc_nitro
-    6. sudo scalar probe <device> && sudo scalar exposure
-    7. sudo scalar rsyslog-config | sudo tee /etc/rsyslog.d/60-scalar.conf >/dev/null
+    8. sudo scalar probe <device> && sudo scalar exposure
+    9. sudo scalar rsyslog-config | sudo tee /etc/rsyslog.d/60-scalar.conf >/dev/null
        sudo rsyslogd -N1 && sudo systemctl restart rsyslog
-       Review and persist the inventory firewall rules described in README.md.
-    8. sudo systemctl daemon-reload && sudo systemctl enable --now scalar
-    9. sudo bash deploy/install.sh --verify-only
+       sudo scalar rsyslog-config --nft          -> add to your nftables configuration
+   10. sudo systemctl daemon-reload && sudo systemctl enable --now scalar
+   11. sudo bash deploy/install.sh --verify-only
        sudo systemctl is-active scalar
        sudo -u scalar scalar status
        sudo -u scalar scalar notify test
 
-The service is not started automatically. For upgrades, restart scalar after validation.
+The service is not started automatically. After an upgrade, restart both services:
+    sudo systemctl restart scalar scalar-web
 
 Web dashboard (no default username/password):
     sudo scalar web user-set admin
     sudo systemctl enable --now scalar-web
-    Open http://127.0.0.1:8080 on the server, or use the SSH tunnel in README.md.
+    Open http://127.0.0.1:8080 on the server, or use the SSH tunnel in README.md, "Use the dashboard".
     The legacy admin account (or first account) becomes the bootstrap administrator.
     Other legacy accounts become operators; assign roles from the Users screen.
-    Restart both scalar and scalar-web after upgrading to enable administration.
 EOF

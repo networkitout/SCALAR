@@ -1,4 +1,4 @@
-# SCALAR on Docker (see README, "Quick start: Docker"). One-time setup is automatic:
+# SCALAR on Docker (see README, "Install with Docker"). One-time setup is automatic:
 #   docker compose up -d --build
 # Data: named volumes, plus docker-data/config (config.yaml) and docker-data/export
 # (escrow files, vault backups) on the host. Threat model: docs/threat-model.md.

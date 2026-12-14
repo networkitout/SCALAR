@@ -1,4 +1,4 @@
-# SCALAR container images (see README, "Quick start: Docker").
+# SCALAR container images (see README, "Install with Docker").
 #   app     (default) daemon, web dashboard, CLI; runs as uid 10001 "scalar"
 #   rsyslog           NetScaler syslog listener; binds 514/tcp, then drops to "syslog"
 # Base images are pinned by digest; Python dependencies by hash (requirements.lock).

@@ -58,7 +58,7 @@
 
 ## Docker deployment
 
-The Docker deployment (README, "Quick start: Docker") runs the same code with the same
+The Docker deployment (README, "Install with Docker") runs the same code with the same
 web/daemon split, but without systemd. These properties differ from the native install:
 
 | Native install | Docker deployment |

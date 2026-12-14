@@ -1,4 +1,6 @@
-# SCALAR configuration: copy to /etc/scalar/config.yaml (root:scalar 0640).
+# SCALAR configuration. deploy/install.sh copies this file to /etc/scalar/config.yaml
+# (root:scalar 0640) on first install; edit that copy. README, "What goes in config.yaml",
+# lists what to replace: the example devices, HA pair and notification destinations.
 # This file holds NO secrets. Credentials are referenced as local:<name> and stored in the
 # encrypted vault with `scalar cred set <name>`.
 

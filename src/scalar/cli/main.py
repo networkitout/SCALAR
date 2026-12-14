@@ -481,7 +481,7 @@ def _refuse_in_docker(command: str, instead: str) -> None:
     """Commands that edit systemd units cannot work in the Docker deployment."""
     if key_file_path() is not None:
         _fail(f"{command} is not available in the Docker deployment; {instead} "
-              "(see README, \"Quick start: Docker\")")
+              "(see README, \"Install with Docker\")")
 
 
 def _sealed_key_path(cfg: Config) -> Path:

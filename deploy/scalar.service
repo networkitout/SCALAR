@@ -66,14 +66,13 @@ DevicePolicy=closed
 # Enable after verifying cryptography/argon2-cffi/zstandard on this host:
 #MemoryDenyWriteExecute=yes
 
-# ---- network egress allowlist: edit scalar.service.d/egress.conf ----------------------
-# NetScaler management subnets, SMTP relay, Cribl. localhost covers systemd-resolved
-# (127.0.0.53). Add your DNS servers if you don't use systemd-resolved.
+# ---- network egress allowlist --------------------------------------------------------
+# Appliance management IPs: `sudo scalar device allow-network` (30-appliance-egress.conf).
+# SMTP relay, SIEM/Cribl, webhooks: edit scalar.service.d/egress.conf.
+# localhost covers systemd-resolved (127.0.0.53). Add your DNS servers if you don't use
+# systemd-resolved.
 IPAddressDeny=any
 IPAddressAllow=localhost
-#IPAddressAllow=10.0.0.0/24
-#IPAddressAllow=192.0.2.25/32
-#IPAddressAllow=192.0.2.40/32
 
 [Install]
 WantedBy=multi-user.target

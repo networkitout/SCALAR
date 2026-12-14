@@ -2,11 +2,23 @@
 
 ## Unreleased
 
+**Documentation.** The README now starts with installation: a table to choose between the
+native, Docker and Docker Desktop installs, a shared "What goes in config.yaml" guide, and
+numbered steps for each method. Fixes where the docs and files disagreed:
+
+- The native steps never ran `scalar device allow-network`, so the daemon could not reach the
+  appliances once started (its unit denies all egress). It is now step 5; `egress.conf` is
+  only for notification destinations, and its example and the unit's comments say so.
+- The Docker steps now say to paste the `spki_pin` line into `config.yaml`.
+- Upgrades run the installer from the repository checkout; `/opt/scalar` has no `deploy/`.
+- The installer's printed next steps follow the README's order.
+- Docker Desktop: no `sudo`, a `.env` port override, and why syslog collection is unreliable.
+
 **Docker deployment.** `docker compose up -d --build` runs SCALAR on any Linux host with
 Docker Engine and Compose v2, including hosts the native installer rejects (Ubuntu 22.04).
 One image (`Dockerfile`, Python 3.12, hash-pinned dependencies, uid 10001) and a
 `compose.yaml` with `init`, `db` (PostgreSQL 16), `migrate`, `scalar`, `web` and `rsyslog`
-services. See README, "Quick start: Docker", and the new "Docker deployment" section of
+services. See README, "Install with Docker", and the new "Docker deployment" section of
 `docs/threat-model.md`: the vault key is stored unsealed in a volume only the daemon mounts,
 and egress is unrestricted until the script from `device allow-network --docker` is run.
 

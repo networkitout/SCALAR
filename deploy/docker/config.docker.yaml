@@ -1,6 +1,8 @@
 # SCALAR configuration for the Docker deployment. `docker compose up` copies this file to
 # docker-data/config/config.yaml (owned by container uid 10001) on first start; edit that
-# copy with sudo, then `docker compose restart scalar rsyslog`.
+# copy (with sudo on Linux), then `docker compose restart scalar rsyslog`. README,
+# "What goes in config.yaml", lists what to replace: the example devices, HA pair and
+# notification destinations.
 # This file holds NO secrets. Credentials are referenced as local:<name> and stored in the
 # encrypted vault with `scalar cred set <name>`.
 

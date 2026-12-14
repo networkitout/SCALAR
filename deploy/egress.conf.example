@@ -1,6 +1,9 @@
 [Service]
-# Allow management IPs, SMTP, and SIEM/webhook destinations before starting.
+# Outbound addresses the monitoring service may reach, besides the appliances.
+# Add one line per SMTP relay, SIEM/Cribl and webhook address, then
+#   sudo systemctl daemon-reload && sudo systemctl restart scalar
+# Appliance management IPs don't go here: `sudo scalar device allow-network` writes them
+# to 30-appliance-egress.conf from the device inventory.
 # Keep customization here so package upgrades do not replace it.
-#IPAddressAllow=10.0.0.0/24
 #IPAddressAllow=192.0.2.25/32
 #IPAddressAllow=192.0.2.40/32
