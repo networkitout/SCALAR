@@ -531,6 +531,7 @@ peer-authenticated control socket; the browser process never receives the vault 
 | Health | Device collection diagnostics, recent action failures, host/process resource counters, database totals and notification delivery status |
 | Detection | Fetch logs through read-only NITRO, run hunts, review persistent history, manage custom hunt rules, import script-derived templates, and compare config text |
 | Configuration | View redacted snapshots and unified DIFFs against a selected historical snapshot |
+| Traffic trace | Search the indexed configurations by URL or by back-end server and see the chain between them: VIP, content-switching and responder policies, LB vservers, service groups, servers, GSLB and Gateway hops, now or as of an earlier time. Host names are also resolved through DNS from the SCALAR host, and those matches are labelled. Download the redacted result as JSON or CSV. Open to every role |
 | Operations / Archive | Search retained raw logs and verify integrity against an optional external chain head |
 | Operations / Vault | Download a passphrase-encrypted backup and restore credentials under the current host key |
 | Operations / Host setup | Generate appliance commands, rsyslog configuration, and firewall rules for an administrator to review/apply |

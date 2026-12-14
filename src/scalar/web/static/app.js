@@ -1,7 +1,7 @@
 "use strict";
 
 const state = { session: null, overview: null, view: "overview", days: "7", minimum: "info", device: "", query: "", offset: 0, kind: "running", snapshot: null, comparison: "previous", codeMode: "diff", records: [], request: 0 };
-const titles = { overview: "Overview", findings: "Findings", detection: "Detection", devices: "Devices", health: "Health", exposure: "Exposure", events: "Audit log", configurations: "Configuration", delivery: "Delivery", settings: "Settings", users: "Users", credentials: "Credentials", operations: "Operations", account: "My account" };
+const titles = { overview: "Overview", findings: "Findings", detection: "Detection", devices: "Devices", health: "Health", exposure: "Exposure", events: "Audit log", configurations: "Configuration", trace: "Traffic trace", delivery: "Delivery", settings: "Settings", users: "Users", credentials: "Credentials", operations: "Operations", account: "My account" };
 const healthView = { tab: "platform", device: "", outcome: "failures" };
 const categories = { config_change: "Configuration", log_rule: "Log detection", session_reuse: "Session reuse", exposure: "Exposure", health: "Health", digest: "Digest" };
 const levels = ["critical", "high", "medium", "low", "info"];
@@ -383,6 +383,153 @@ async function renderConfigurations() {
   return root;
 }
 
+const traceView = { direction: "url", query: "", asOf: "", device: "", result: null };
+const traceKinds = { cs_vserver: "CS vserver", lb_vserver: "LB vserver", vpn_vserver: "Gateway", aaa_vserver: "AAA vserver", gslb_vserver: "GSLB vserver", gslb_service: "GSLB service", cs_policy: "CS policy", responder_policy: "Responder", default: "Default", service_group: "Service group", service: "Service", member: "Member", session_policy: "Session policy", session_action: "Session action", sta_server: "STA server", external: "External" };
+const traceVerdicts = { matches: ["Matches", "info"], answered: ["Answered here", "info"], default: ["Default", "info"], may_match: ["May match", ""], may_take_precedence: ["May take precedence", ""], no_match: ["No match", ""], shadowed: ["Shadowed", ""], not_reached: ["Not reached", ""] };
+const traceMatches = { vip: "VIP", dns: "DNS", dns_record: "ADC DNS record", gslb: "GSLB domain", rule: "Rule", session_url: "Gateway URL", redirect_url: "Redirect URL", default: "Default", certkey: "Certificate" };
+const traceHints = { url: ["https://portal.example.com/app/login", "Enter a URL, a host name or a VIP address (IP or IP:port)."], server: ["10.20.4.11, 10.20.4.0/24 or web01.internal", "Enter a server IP, a subnet, a host name or a server object name, optionally with :port."] };
+
+function traceAddress(ip, port) { return ip ? `${ip.includes(":") ? `[${ip}]` : ip}${port ? `:${port}` : ""}` : null; }
+function traceSummary(node) {
+  const s = node.settings || {};
+  const parts = [];
+  if (["cs_vserver", "lb_vserver", "vpn_vserver", "aaa_vserver"].includes(node.kind)) {
+    const address = s.ip && s.ip !== "0.0.0.0" && s.port ? traceAddress(s.ip, s.port) : "not directly addressable";
+    parts.push([s.protocol, address].filter(Boolean).join(" "));
+    if (s.state && s.state !== "ENABLED") parts.push(s.state);
+    if (s.lb_method) parts.push(s.lb_method);
+    if (s.persistence) parts.push(`${s.persistence}${s.persistence_timeout ? ` ${s.persistence_timeout} min` : ""}`);
+    if (s.certkeys?.length) parts.push(`cert ${s.certkeys.map((c) => `${c.name}${c.sni ? " (SNI)" : ""}`).join(", ")}`);
+    if (s.rewrite?.length) parts.push(`rewrite ${s.rewrite.join(", ")}`);
+    if (s.auth_policies?.length) parts.push(`authentication ${s.auth_policies.join(", ")}`);
+  } else if (node.kind === "gslb_vserver") {
+    parts.push([s.protocol, s.lb_method].filter(Boolean).join(" "), `domains ${(s.domains || []).join(", ") || "none"}`);
+  } else if (["cs_policy", "responder_policy", "session_policy"].includes(node.kind)) {
+    if (s.priority != null) parts.push(`priority ${s.priority}`);
+    if (s.target) parts.push(node.kind === "responder_policy" ? `${s.action_type || "action"} ${s.target}` : `to ${s.target}`);
+    else if (s.action_type) parts.push(s.action_type);
+  } else if (node.kind === "service_group" || node.kind === "service") {
+    if (node.kind === "service") parts.push(`${traceAddress(s.ip || s.host, s.port) || s.server} ${s.protocol || ""}`.trim());
+    else parts.push(s.protocol);
+    if (s.state && s.state !== "ENABLED") parts.push(s.state);
+    if (s.monitors?.length) parts.push(`monitor ${s.monitors.map((m) => `${m.name}${m.type ? ` (${[m.type, m.send].filter(Boolean).join(" ")})` : ""}`).join(", ")}`);
+  } else if (node.kind === "member") {
+    parts.push(traceAddress(s.ip || s.host, s.port), s.weight && s.weight !== 1 ? `weight ${s.weight}` : null, s.state && s.state !== "ENABLED" ? s.state : null);
+  } else if (node.kind === "gslb_service") {
+    parts.push(traceAddress(s.server_ip, s.port), s.site ? `site ${s.site}` : null);
+  } else if (node.kind === "session_action") {
+    parts.push(s.wihome || s.storefronturl);
+  } else if (node.kind === "default") {
+    parts.push("applies when no policy above matches");
+  }
+  return parts.filter(Boolean).join(" · ");
+}
+
+function traceNode(node) {
+  const verdict = traceVerdicts[node.verdict];
+  const dim = ["no_match", "shadowed", "not_reached"].includes(node.verdict);
+  const rule = node.settings?.rule && node.settings.rule !== "true" ? node.settings.rule : (node.settings?.url || node.settings?.domain ? [node.settings.domain, node.settings.url].filter(Boolean).join(" ") : null);
+  const row = element("div", { class: "trace-row" }, [
+    element("span", { class: "trace-kind", text: traceKinds[node.kind] || node.kind }),
+    element("span", { class: "trace-name mono", text: node.name }),
+    node.hop ? badge("Hop", "") : null,
+    node.hop ? element("span", { class: "trace-summary", text: `on ${node.device}` }) : null,
+    node.role === "backup" ? badge("Backup", "") : null,
+    node.loop ? badge("Loop", "") : null,
+    node.target ? badge("Searched server", "info") : null,
+    node.via === "dns" ? badge("Via DNS", "") : null,
+    verdict ? badge(verdict[0], verdict[1]) : null,
+    element("span", { class: "trace-summary", text: traceSummary(node) }),
+  ]);
+  const details = [rule ? element("code", { class: "trace-rule", text: rule }) : null, node.reason ? element("span", { class: "trace-reason", text: node.reason }) : null].filter(Boolean);
+  return element("li", { class: `trace-node${dim ? " dim" : ""}` }, [row, details.length ? element("div", { class: "trace-details" }, details) : null, node.children?.length ? element("ul", { class: "trace-children" }, node.children.map(traceNode)) : null]);
+}
+
+function traceResult(result) {
+  const entry = result.entry;
+  const where = result.pair ? `${result.pair} (${result.devices.join(", ")})` : result.devices.join(", ");
+  const header = element("div", { class: "trace-card-header" }, [
+    element("div", {}, [element("strong", { class: "mono trace-entry", text: traceAddress(entry.ip, entry.port) || entry.name }), element("span", { class: "record-subtitle", text: `${traceKinds[entry.kind] || entry.kind} ${entry.name}${entry.protocol ? ` · ${entry.protocol}` : ""} · ${where}` })]),
+    result.nodes_differ ? badge("HA nodes differ", "medium") : null,
+  ]);
+  const matched = result.matched_by.length ? element("div", { class: "forensic-chips trace-matches" }, result.matched_by.map((match) => element("span", { class: "forensic-chip", title: match.detail }, [`${traceMatches[match.type] || match.type}: `, element("span", { class: "mono", text: match.detail.length > 90 ? `${match.detail.slice(0, 87)}...` : match.detail })]))) : null;
+  return element("article", { class: "trace-card" }, [header, matched, element("ul", { class: "trace-tree", "aria-label": `Chain from ${entry.name}` }, [traceNode(result.chain)])]);
+}
+
+function tracePaths(result) {
+  const rows = [];
+  const walk = (node, trail) => {
+    const next = [...trail, node];
+    if (!node.children?.length) { rows.push(next); return; }
+    node.children.forEach((child) => walk(child, next));
+  };
+  walk(result.chain, []);
+  return rows;
+}
+
+function traceCsv(data) {
+  const cell = (value) => { let text = value == null ? "" : String(value); if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`; return `"${text.replaceAll('"', '""')}"`; };
+  const lines = [["entry_device", "entry", "matched_by", "path", "server", "server_address", "port", "verdicts"].map(cell).join(",")];
+  data.results.forEach((result) => tracePaths(result).forEach((path) => {
+    const leaf = path[path.length - 1];
+    const s = leaf.settings || {};
+    lines.push([result.devices.join(" "), `${result.entry.kind} ${result.entry.name} ${traceAddress(result.entry.ip, result.entry.port) || ""}`.trim(), result.matched_by.map((m) => `${m.type}: ${m.detail}`).join("; "), path.map((node) => node.name).join(" > "), leaf.name, s.ip || s.host || s.server_ip || s.url || "", s.port ?? "", path.filter((node) => node.verdict).map((node) => `${node.name}: ${node.verdict}`).join(" > ")].map(cell).join(","));
+  }));
+  return lines.join("\r\n") + "\r\n";
+}
+
+async function renderTrace() {
+  const devices = state.overview.devices;
+  const data = traceView.result;
+  const exports = [element("button", { class: "secondary-button", disabled: !data?.results.length, onclick: () => download(`trace-${data.direction}.json`, JSON.stringify(data, null, 2)) }, [icon("file-json"), "JSON"]), element("button", { class: "secondary-button", disabled: !data?.results.length, onclick: () => download(`trace-${data.direction}.csv`, traceCsv(data)) }, [icon("sheet"), "CSV"])];
+  const root = element("div", {}, [heading("Traffic trace", "Find what serves a URL, or every URL that reaches a back-end server", exports)]);
+  const input = element("input", { type: "search", id: "trace-query", name: "query", placeholder: traceHints[traceView.direction][0], "aria-label": traceView.direction === "url" ? "URL, host name or VIP" : "Server address, subnet, host or name", value: traceView.query, maxlength: "2048", required: true, autocomplete: "off", spellcheck: "false" });
+  const asOf = element("input", { type: "datetime-local", id: "trace-as-of", "aria-label": "As of (local time)", value: traceView.asOf, onchange: (event) => { traceView.asOf = event.target.value; if (traceView.query) search(); } });
+  const search = () => { traceView.query = input.value.trim(); traceView.result = null; loadView(); };
+  const directions = segmented([["url", "URL"], ["server", "Back-end server"]], traceView.direction, (value) => { if (value !== traceView.direction) traceView.query = ""; traceView.direction = value; traceView.result = null; loadView(); });
+  directions.querySelectorAll("button").forEach((button) => { button.type = "button"; });
+  const form = element("form", { class: "trace-form", onsubmit: (event) => { event.preventDefault(); search(); } }, [
+    element("div", { class: "toolbar" }, [directions, element("div", { class: "search-field trace-search" }, [icon(traceView.direction === "url" ? "link" : "server"), input]), element("button", { class: "primary-button", type: "submit" }, [icon("route"), "Trace"])]),
+    element("div", { class: "toolbar trace-filters" }, [element("span", { class: "trace-filter" }, [element("label", { for: "trace-as-of", text: "As of" }), asOf, traceView.asOf ? element("button", { type: "button", class: "text-button", onclick: () => { traceView.asOf = ""; if (traceView.query) search(); else loadView(); } }, ["Now"]) : element("span", { class: "muted trace-now", text: "Now" })]), element("span", { class: "trace-filter" }, [element("label", { for: "trace-device", text: "Device" }), Object.assign(selectControl("Device", [["", "All devices"], ...devices.map((device) => [device.name, device.name])], traceView.device, (value) => { traceView.device = value; if (traceView.query) search(); }), { id: "trace-device" })])]),
+  ]);
+  root.append(form);
+  if (!traceView.query) {
+    root.append(empty("Search the collected configurations", traceHints[traceView.direction][1], "route"));
+    return root;
+  }
+  let result = data;
+  if (!result) {
+    const params = new URLSearchParams({ direction: traceView.direction, query: traceView.query });
+    if (traceView.asOf) params.set("as_of", new Date(traceView.asOf).toISOString());
+    if (traceView.device) params.set("device", traceView.device);
+    try {
+      result = await api(`trace?${params}`);
+    } catch (error) {
+      root.append(notice(error.message, error.status !== 422));
+      return root;
+    }
+    traceView.result = result;
+    root.querySelectorAll(".page-heading .secondary-button").forEach((button) => { button.disabled = !result.results.length; });
+  }
+  const status = [];
+  if (result.dns.host) {
+    if (result.dns.error) status.push(notice(`DNS lookup from SCALAR failed: ${result.dns.error}. Showing configuration matches only.`));
+    else status.push(element("p", { class: "trace-dns" }, [icon("globe"), element("span", { class: "mono", text: result.dns.host }), ` resolved by SCALAR to `, element("span", { class: "mono", text: result.dns.addresses.join(", ") || "no addresses" })]));
+  }
+  const behind = Object.entries(result.index).filter(([, value]) => value.behind).map(([name]) => name);
+  if (behind.length) status.push(notice(`Indexing is behind for ${behind.join(", ")}: the newest configuration snapshot is not searchable yet.`));
+  if (result.truncated) status.push(notice("More than 200 entry points matched. Narrow the search to see the rest."));
+  root.append(...status);
+  result.notes.forEach((note) => root.append(element("p", { class: "table-note", text: note })));
+  if (!result.results.length) {
+    root.append(empty("No matching configuration", result.direction === "url" ? "No VIP, rule, DNS record or GSLB domain in the indexed configurations matches this URL." : "No service, service group member, GSLB service or Gateway URL in the indexed configurations points at this server.", "search-x"));
+    return root;
+  }
+  root.append(element("p", { class: "table-note trace-count", text: `${formatNumber(result.results.length)} entry point${result.results.length === 1 ? "" : "s"}${result.as_of ? ` as of ${forensicStamp(result.as_of)}` : ""}` }));
+  root.append(element("div", { class: "trace-results" }, result.results.map(traceResult)));
+  return root;
+}
+
 function segmented(options, selected, onChange) { return element("div", { class: "segmented", role: "group" }, options.map(([value, label]) => element("button", { class: value === selected ? "selected" : "", "aria-pressed": String(value === selected), onclick: () => onChange(value), text: label }))); }
 
 async function renderDelivery() {
@@ -428,7 +575,7 @@ async function loadView() {
     state.overview = await api("overview");
     if (request !== state.request) return;
     updateChrome();
-    const renders = { overview: renderOverview, findings: renderRecords, detection: AdminUI.detection, health: renderHealth, exposure: renderRecords, events: renderRecords, devices: renderDevices, configurations: renderConfigurations, delivery: renderDelivery, settings: AdminUI.isAdmin() ? AdminUI.settings : renderSettings, users: AdminUI.users, credentials: AdminUI.credentials, operations: AdminUI.operations, account: AdminUI.account };
+    const renders = { overview: renderOverview, findings: renderRecords, detection: AdminUI.detection, health: renderHealth, exposure: renderRecords, events: renderRecords, devices: renderDevices, configurations: renderConfigurations, trace: renderTrace, delivery: renderDelivery, settings: AdminUI.isAdmin() ? AdminUI.settings : renderSettings, users: AdminUI.users, credentials: AdminUI.credentials, operations: AdminUI.operations, account: AdminUI.account };
     const view = await renders[state.view]();
     if (request !== state.request) return;
     $("#content").replaceChildren(view);

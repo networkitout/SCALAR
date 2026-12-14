@@ -78,6 +78,8 @@ extend-immutable-calls = ["datetime.timedelta"]
 "tests/**" = ["S", "B", "E501"]
 # printed NetScaler CLI commands must stay on one line
 "src/scalar/appliance.py" = ["E501"]
+# the preview's sample ns.conf lines are real one-line commands too
+"src/scalar/web/demo.py" = ["E501"]
 
 [tool.mypy]
 python_version = "3.12"

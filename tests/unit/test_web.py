@@ -1091,3 +1091,38 @@ async def test_resolve_host_deduplicates(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", answers)
     assert await resolve_host("portal.example.com") == ["203.0.113.10", "2001:db8::10"]
+
+
+def test_preview_trace_has_realistic_chains() -> None:
+    from scalar.web.demo import preview_app
+
+    app = preview_app()
+    try:
+        with TestClient(app, base_url="http://localhost") as client:
+            url = client.get("/api/trace", params={
+                "direction": "url", "query": "https://portal.example.com/app/login"}).json()
+            assert url["dns"]["addresses"] == ["203.0.113.10"]
+            first = url["results"][0]
+            assert first["entry"]["name"] == "cs_portal" and first["pair"] == "london-adc"
+            assert '"service_group"' in json.dumps(first["chain"])
+            server = client.get("/api/trace", params={"direction": "server",
+                                                      "query": "10.20.4.0/24"}).json()
+            assert server["results"]
+            earlier = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+            before = client.get("/api/trace", params={"direction": "server",
+                                                      "query": "10.20.4.12", "as_of": earlier})
+            now = client.get("/api/trace", params={"direction": "server", "query": "10.20.4.12"})
+            assert before.json()["results"] != now.json()["results"]  # a member changed today
+            assert all(not v["behind"] for v in now.json()["index"].values())
+    finally:
+        app.state.preview_database.close()
+        app.state.preview_directory.cleanup()
+
+
+def test_packaged_ui_has_trace_page() -> None:
+    static = Path(__file__).parents[2] / "src" / "scalar" / "web" / "static"
+    html = (static / "index.html").read_text()
+    assert 'href="#trace"' in html and 'data-lucide="route"' in html
+    assert "Traffic trace" in html
+    script = (static / "app.js").read_text()
+    assert "renderTrace" in script and "trace: renderTrace" in script
