@@ -8,6 +8,9 @@ Layout under <state_dir>/configs/:
 Raw text is kept (not redacted) because it is the forensic record. Every directory is
 0700 and every file 0600, owned by the service user. Redaction happens when diffs leave
 the process.
+
+Device names and state keys become file names, so every one is checked here, at the point
+of use, whatever the caller: they must be a single plain file-name component.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,6 +29,11 @@ import zstandard
 from scalar.secrets.vault import atomic_write
 
 KINDS = frozenset({"running", "saved"})
+# Same rule as config.Device.name, so no configured device is ever refused.
+DEVICE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+# State keys are device names or derived keys such as "_fim-<device>" and "ha-<pair>".
+STATE_KEY = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,13 +65,34 @@ class FileSnapshotStore:
         for sub in ("blobs", "index", "state"):
             (root / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
 
+    def _child(self, sub: str, name: str, suffix: str) -> Path:
+        """``root/sub/name+suffix``, refusing anything that would land outside ``root/sub``.
+
+        ``name`` has already passed a strict pattern; the normalise-and-prefix check below
+        keeps the guarantee even if a pattern is ever loosened.
+        """
+        base = os.path.normpath(os.path.join(self.root, sub))
+        full = os.path.normpath(os.path.join(base, name + suffix))
+        if not full.startswith(base + os.sep) or os.path.dirname(full) != base:
+            raise ValueError(f"{name!r} is not a plain file name")
+        return Path(full)
+
     def _index(self, device: str, kind: str) -> Path:
         if kind not in KINDS:
             raise ValueError(f"unknown snapshot kind {kind!r}")
-        return self.root / "index" / f"{device}.{kind}.jsonl"
+        if not isinstance(device, str) or not DEVICE_NAME.fullmatch(device):
+            raise ValueError(f"invalid device name {device!r}")
+        return self._child("index", device, f".{kind}.jsonl")
+
+    def _state(self, key: str) -> Path:
+        if not isinstance(key, str) or not STATE_KEY.fullmatch(key):
+            raise ValueError(f"invalid state key {key!r}")
+        return self._child("state", key, ".json")
 
     def _blob(self, sha: str) -> Path:
-        return self.root / "blobs" / sha[:2] / f"{sha}.zst"
+        if not isinstance(sha, str) or not SHA256_HEX.fullmatch(sha):
+            raise ValueError(f"invalid snapshot hash {sha!r}")
+        return self._child(os.path.join("blobs", sha[:2]), sha, ".zst")
 
     def history(self, device: str, kind: str) -> list[Snapshot]:
         path = self._index(device, kind)
@@ -113,12 +143,12 @@ class FileSnapshotStore:
         return text
 
     def get_state(self, device: str) -> dict[str, Any]:
-        p = self.root / "state" / f"{device}.json"
+        p = self._state(device)
         if not p.exists():
             return {}
         state: dict[str, Any] = json.loads(p.read_text("utf-8"))
         return state
 
     def set_state(self, device: str, state: dict[str, Any]) -> None:
-        atomic_write(self.root / "state" / f"{device}.json",
+        atomic_write(self._state(device),
                      json.dumps(state, indent=2, sort_keys=True).encode())
