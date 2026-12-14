@@ -189,6 +189,7 @@ def _add(builder: _Builder, kind: str, command: Command) -> None:
                                  "url": _text(command, "url"), "domain": _text(command, "domain")})
     elif kind == "cs_action":
         builder.put(kind, name, {"target_lb": _text(command, "targetLBVserver"),
+                                 "target_vserver": _text(command, "targetVserver"),
                                  "target_expr": _text(command, "targetVserverExpr")})
     elif kind == "responder_action":
         builder.put(kind, name, {"type": pos[0] if pos else None,

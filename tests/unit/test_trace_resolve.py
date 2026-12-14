@@ -341,3 +341,45 @@ def test_storefront_reached_through_gateway() -> None:
     assert sorted(names(result)) == ["gw_citrix", "lb_storefront"]
     storefront = next(r for r in result.results if r["entry"]["name"] == "lb_storefront")
     assert {"type": "dns_record", "detail": "storefront.example.com"} in storefront["matched_by"]
+
+
+def test_bare_vip_search_shows_every_branch() -> None:
+    result = result_for(trace_url(estate(), parse_url_query("203.0.113.10:443")).results,
+                        "cs_portal")
+    policy = find(result["chain"], "cs_policy", "pol_app")
+    assert policy is not None and "verdict" not in policy  # nothing known to evaluate
+    assert find(policy, "member", "web01") is not None
+    assert find(result["chain"], "default", "lb_default") is not None
+
+
+def test_vip_search_with_path_treats_host_rules_as_may_match() -> None:
+    query = parse_url_query("203.0.113.10:443/app/login")
+    result = result_for(trace_url(estate(), query).results, "cs_portal")
+    policy = find(result["chain"], "cs_policy", "pol_app")
+    assert policy is not None and policy["verdict"] == "may_match"
+    assert find(policy, "member", "web01") is not None
+
+
+def test_unified_gateway_target_vserver_is_followed() -> None:
+    extra = ("add cs vserver cs_ug SSL 203.0.113.40 443\n"
+             "add cs action act_gw -targetVserver gw_citrix\n"
+             'add cs policy pol_gw -rule "HTTP.REQ.HOSTNAME.EQ(\\"gw.example.com\\")" '
+             "-action act_gw\n"
+             "bind cs vserver cs_ug -policyName pol_gw -priority 100\n")
+    found = estate(extra=extra)
+    chain = result_for(trace_url(found, parse_url_query("https://gw.example.com/")).results,
+                       "cs_ug")["chain"]
+    assert find(chain, "vpn_vserver", "gw_citrix") is not None
+    servers = trace_server(found, parse_server_query("10.20.9.9")).results
+    assert "cs_ug" in [r["entry"]["name"] for r in servers]
+
+
+def test_device_filter_applies_before_the_cap() -> None:
+    many = "".join(f"add lb vserver v{n} HTTP 10.99.{n // 250}.{n % 250 + 1} 80\n"
+                   f"bind lb vserver v{n} svc_static\n" for n in range(MAX_RESULTS + 5))
+    found = Estate({"adc-a": extract_objects(ESTATE_LON + many).objects,
+                    "adc-z": extract_objects(ESTATE_LON).objects}, {})
+    result = trace_server(found, parse_server_query("10.20.5.20"), devices={"adc-z"})
+    assert result.results and not result.truncated
+    assert all(r["devices"] == ["adc-z"] for r in result.results)
+    assert trace_url(found, parse_url_query("10.99.0.1:80"), devices={"adc-z"}).results == []

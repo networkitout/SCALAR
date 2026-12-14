@@ -277,8 +277,9 @@ class WebData:
         pairs = {node: pair.name for pair in self.cfg.ha_pairs for node in pair.nodes}
         estate = Estate(objects, pairs)
         addresses = dns.get("addresses") or []
-        result = (trace_url(estate, query, addresses) if isinstance(query, UrlQuery)
-                  else trace_server(estate, query, addresses))
+        chosen = wanted if device else None
+        result = (trace_url(estate, query, addresses, chosen) if isinstance(query, UrlQuery)
+                  else trace_server(estate, query, addresses, chosen))
         notes = []
         for name in names:
             if name in wanted and not objects[name]:
@@ -298,7 +299,7 @@ class WebData:
             "query": text, "direction": direction,
             "as_of": as_of.isoformat() if as_of else None, "dns": dns, "index": index,
             "notes": notes, "truncated": result.truncated,
-            "results": [r for r in result.results if wanted & set(r["devices"])],
+            "results": result.results,
         }
         scrubbed: dict[str, Any] = registry.scrub_value(document)
         return scrubbed

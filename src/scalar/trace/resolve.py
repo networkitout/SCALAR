@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -321,6 +321,10 @@ class _Walker:
                    path: frozenset[tuple[str, str, str]], hops: int) -> list[dict[str, Any]]:
         lb = device.get("lb_vserver", name)
         if lb is None:
+            # -targetVserver also names Gateway, CS and AAA vservers (Unified Gateway)
+            lb = next((o for kind in ("vpn_vserver", "cs_vserver", "aaa_vserver")
+                       if (o := device.get(kind, name)) is not None), None)
+        if lb is None:
             return [_node("lb_vserver", name or "", device.name, reason="not in configuration")]
         if (device.name, lb.kind, lb.name) in path:
             return [_node(lb.kind, lb.name, device.name, loop=True)]
@@ -336,7 +340,9 @@ class _Walker:
             policy = device.get("cs_policy", binding["policy"])
             document = policy.document if policy else {}
             action = device.get("cs_action", document.get("action"))
-            target = binding.get("target") or (action.document["target_lb"] if action else None)
+            target = binding.get("target") or (
+                (action.document["target_lb"] or action.document.get("target_vserver"))
+                if action else None)
             expression = action.document["target_expr"] if action else None
             settings = {"priority": binding["priority"], "rule": document.get("rule"),
                         "url": document.get("url"), "domain": document.get("domain"),
@@ -543,7 +549,8 @@ def _mentions(device: _Device, obj: TraceObject, host: str) -> list[dict[str, st
     return found
 
 
-def trace_url(estate: Estate, query: UrlQuery, dns_addresses: Sequence[str] = ()) -> TraceResult:
+def trace_url(estate: Estate, query: UrlQuery, dns_addresses: Sequence[str] = (),
+              devices: Collection[str] | None = None) -> TraceResult:
     walker = _Walker(estate)
     candidates: dict[tuple[str, str, str], tuple[TraceObject, list[dict[str, str]]]] = {}
 
@@ -585,7 +592,10 @@ def trace_url(estate: Estate, query: UrlQuery, dns_addresses: Sequence[str] = ()
                     candidates[key] = (obj, kept)
                 else:
                     del candidates[key]
-    request = Request(host or query.ip or "", query.path, query.query)
+    # A bare address search gives neither host nor path: show every branch, as the server
+    # direction does. With a path but no host, host rules are "may match".
+    request = (None if not host and query.path == "/" and not query.query else
+               Request(host or query.ip or "", query.path, query.query, host_known=bool(host)))
     found = []
     for (owner, _, _), (obj, matches) in candidates.items():
         chain = walker.vserver(owner, obj, request)
@@ -593,7 +603,15 @@ def trace_url(estate: Estate, query: UrlQuery, dns_addresses: Sequence[str] = ()
                 m["type"] in ("dns", "certkey") for m in matches):
             chain["via"] = "dns"
         found.append((owner, obj, matches, chain))
-    results = _group(estate, found)
+    return _limit(_group(estate, found), devices)
+
+
+def _limit(results: list[dict[str, Any]], devices: Collection[str] | None) -> TraceResult:
+    """Keep the entry points on the chosen devices, then cap. Every device is still walked,
+    because hops cross devices."""
+    if devices is not None:
+        wanted = set(devices)
+        results = [r for r in results if wanted & set(r["devices"])]
     return TraceResult(results[:MAX_RESULTS], len(results) > MAX_RESULTS)
 
 
@@ -659,8 +677,8 @@ def _known_hosts(walker: _Walker, device: str, obj: TraceObject) -> list[dict[st
     return found
 
 
-def trace_server(estate: Estate, query: ServerQuery,
-                 dns_addresses: Sequence[str] = ()) -> TraceResult:
+def trace_server(estate: Estate, query: ServerQuery, dns_addresses: Sequence[str] = (),
+                 devices: Collection[str] | None = None) -> TraceResult:
     walker = _Walker(estate, _target_test(query, dns_addresses))
     found = []
     for device in walker.devices.values():
@@ -672,5 +690,4 @@ def trace_server(estate: Estate, query: ServerQuery,
                 continue
             matched = _conditions(chain) + _known_hosts(walker, device.name, obj)
             found.append((device.name, obj, matched, chain))
-    results = _group(estate, found)
-    return TraceResult(results[:MAX_RESULTS], len(results) > MAX_RESULTS)
+    return _limit(_group(estate, found), devices)

@@ -71,3 +71,25 @@ def test_request_url_includes_query() -> None:
 ])
 def test_classic_policies(url: str | None, domain: str | None, verdict: str) -> None:
     assert evaluate_classic(url, domain, REQ).verdict == Verdict(verdict)
+
+
+@pytest.mark.parametrize("rule", [
+    'HTTP.REQ.HOSTNAME.EQ(HTTP.REQ.HEADER("X-Host"))',
+    "HTTP.REQ.HOSTNAME.EQ(portal.example.com)",
+    'HTTP.REQ.URL.PATH.STARTSWITH_ANY(ps_paths)',
+])
+def test_non_literal_argument_may_match(rule: str) -> None:
+    result = evaluate(rule, Request("portal.example.com", "/app"), {"ps_paths": ["/app"]})
+    assert result.verdict is Verdict.MAY_MATCH
+    assert result.reason
+
+
+def test_unknown_host_makes_host_terms_may_match() -> None:
+    request = Request("203.0.113.10", "/app/login", host_known=False)
+    result = evaluate('HTTP.REQ.HOSTNAME.EQ("portal.example.com") && '
+                      'HTTP.REQ.URL.PATH.STARTSWITH("/app")', request)
+    assert result.verdict is Verdict.MAY_MATCH
+    assert "host" in (result.reason or "")
+    assert evaluate('HTTP.REQ.URL.PATH.STARTSWITH("/old")', request).verdict is Verdict.NO_MATCH
+    assert evaluate_classic(None, "portal.example.com", request).verdict is Verdict.MAY_MATCH
+    assert evaluate_classic("/old*", "portal.example.com", request).verdict is Verdict.NO_MATCH

@@ -25,6 +25,7 @@ class Request:
     host: str
     path: str
     query: str = ""
+    host_known: bool = True  # False when searching by VIP address: the Host header is unknown
 
     @property
     def url(self) -> str:
@@ -102,6 +103,7 @@ def _tokenize(rule: str) -> list[_Token]:
 class _Segment:
     name: str
     args: tuple[str, ...] | None  # None when the segment is not a call
+    literal: tuple[bool, ...] = ()  # per argument: exactly one quoted string
 
 
 class _Parser:
@@ -163,7 +165,9 @@ class _Parser:
             return _Segment(name.upper(), None)
         self.pos += 1
         args: list[str] = []
+        literal: list[bool] = []
         current: list[str] = []
+        kinds: list[str] = []
         depth = 0
         while True:
             kind = self.peek()
@@ -174,34 +178,39 @@ class _Parser:
             if kind == ")" and depth == 0:
                 if current or args:
                     args.append("".join(current))
-                return _Segment(name.upper(), tuple(args))
+                    literal.append(kinds == ["str"])
+                return _Segment(name.upper(), tuple(args), tuple(literal))
             if kind == "," and depth == 0:
                 args.append("".join(current))
-                current = []
+                literal.append(kinds == ["str"])
+                current, kinds = [], []
                 continue
             depth += {"(": 1, ")": -1}.get(kind, 0)
             current.append(token.text)
+            kinds.append(kind)
 
 
 _PREDICATES = frozenset({"EQ", "STARTSWITH", "ENDSWITH", "CONTAINS"})
 _SET_PREDICATES = frozenset({"EQUALS_ANY", "CONTAINS_ANY", "STARTSWITH_ANY", "ENDSWITH_ANY"})
 
 
-def _subject(segments: tuple[_Segment, ...], request: Request) -> tuple[str, int] | None:
-    """The request text a term reads and how many segments name it, or None if unsupported."""
+def _subject(segments: tuple[_Segment, ...], request: Request
+             ) -> tuple[str, int, bool] | None:
+    """The request text a term reads, how many segments name it and whether it is the host,
+    or None if unsupported."""
     names = [s.name for s in segments]
     if names[:2] != ["HTTP", "REQ"] or len(segments) < 3:
         return None
     third = segments[2]
     if third.name == "HOSTNAME" and third.args is None:
         used = 4 if len(names) > 3 and names[3] == "SERVER" and segments[3].args is None else 3
-        return request.host, used
+        return request.host, used, True
     if third.name == "HEADER" and third.args and third.args[0].lower() == "host":
-        return request.host, 3
+        return request.host, 3, True
     if third.name == "URL" and third.args is None:
         if len(names) > 3 and names[3] == "PATH" and segments[3].args is None:
-            return request.path, 4
-        return request.url, 3
+            return request.path, 4, False
+        return request.url, 3, False
     return None
 
 
@@ -225,7 +234,10 @@ def _term(segments: tuple[_Segment, ...], request: Request,
     found = _subject(segments, request)
     if found is None:
         return unsupported
-    value, index = found
+    value, index, is_host = found
+    if is_host and not request.host_known:
+        return Evaluation(Verdict.MAY_MATCH, "depends on the host name, which a search by "
+                                             "address does not give")
     ignore_case = False
     while index < len(segments):
         segment = segments[index]
@@ -242,6 +254,9 @@ def _term(segments: tuple[_Segment, ...], request: Request,
     predicate = segments[index]
     if predicate.args is None or len(predicate.args) != 1:
         return unsupported
+    if not predicate.literal[0]:
+        return Evaluation(Verdict.MAY_MATCH, f"{text}: compares with something other than "
+                                             "a quoted string, which is not evaluated")
     if predicate.name in _PREDICATES:
         candidates: Sequence[str] = predicate.args
     elif predicate.name in _SET_PREDICATES:
@@ -294,6 +309,9 @@ def evaluate_classic(url: str | None, domain: str | None, request: Request) -> E
         return Evaluation(Verdict.MAY_MATCH, "policy has neither a rule, a URL nor a domain")
     if url is not None and not fnmatch.fnmatchcase(request.path, url):
         return NO_MATCH
+    if domain is not None and not request.host_known:
+        return Evaluation(Verdict.MAY_MATCH, "depends on the host name, which a search by "
+                                             "address does not give")
     if domain is not None and domain.casefold().rstrip(".") != request.host.casefold():
         return NO_MATCH
     return MATCHES
