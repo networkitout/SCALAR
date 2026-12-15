@@ -64,17 +64,47 @@ You need:
 ### What goes in `config.yaml`
 
 Both install methods use the same configuration file: `/etc/scalar/config.yaml` for a native
-install, `docker-data/config/config.yaml` for Docker. The installer creates it from an example
+install, `docker-data/config/config.yaml` for Docker. The installer creates it from a template
 ([deploy/config.example.yaml](deploy/config.example.yaml), or
-[deploy/docker/config.docker.yaml](deploy/docker/config.docker.yaml) for Docker) that contains
-two placeholder appliances and three placeholder notification destinations. Replace them:
+[deploy/docker/config.docker.yaml](deploy/docker/config.docker.yaml) for Docker) that has no
+appliances and no notification destinations. Add yours, in the file or in the dashboard's
+Settings (appliances and destinations there need `web.allow_sensitive_settings: true` in the
+file):
 
 | Section | What to set |
 |---|---|
-| `devices` | One entry per appliance: `name` (your label for it), `nsip` (its management IP) and `syslog_sources` (the NSIP plus any SNIPs that send syslog). Keep `mode: observe`. Leave `spki_pin` as it is: a later step fills it in |
-| `ha_pairs` | One entry per HA pair, naming its two devices. Delete the example pair if you have no pairs |
-| `notify` | Keep only the destinations you use (`smtp`, `siem`, `webhook`) and fill in their addresses. Delete the rest: SCALAR tries every destination listed and reports the placeholder ones as failing |
+| `devices` | One entry per appliance: `name` (your label for it), `nsip` (its management IP) and `syslog_sources` (the NSIP plus any SNIPs that send syslog). Keep `mode: observe`. Set `spki_pin` from `scalar device pin` (a later step) |
+| `ha_pairs` | One entry per HA pair, naming its two devices. Leave it empty if you have no pairs |
+| `notify` | Only the destinations you use; SCALAR tries every one listed. Shapes below |
 | `syslog.admin_networks`, `syslog.admin_users` | The networks your administrators work from and their user names. Left empty, the rules that flag administration from elsewhere stay off |
+
+```yaml
+devices:
+  - name: ns-gw-01
+    nsip: 192.0.2.10
+    mode: observe
+    spki_pin: "<output of scalar device pin>"
+    syslog_sources: [192.0.2.10]
+notify:
+  smtp:
+    host: smtp.example.internal
+    port: 587
+    starttls: true
+    sender: scalar@example.com
+    recipients: [netsec@example.com]
+    # credential: local:smtp_relay      # only if the relay needs auth
+    min_severity: medium
+  siem:
+    host: siem.example.internal
+    port: 6514
+    transport: tls                      # or tcp
+    format: json                        # or cef
+    min_severity: info
+  webhook:
+    url: https://hooks.example.com/REPLACE
+    format: slack                       # or generic
+    min_severity: high
+```
 
 Leave everything else at its default unless you have a reason to change it. `timezone` and
 `date_format` already match the syslog settings that `scalar snippets` gives the appliances.

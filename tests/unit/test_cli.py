@@ -11,7 +11,7 @@ from scalar.cli import main as cli
 from scalar.secrets.vault import Vault, generate_key
 from scalar.store.database import Database
 
-EXAMPLE = Path(__file__).parents[2] / "deploy" / "config.example.yaml"
+EXAMPLE = Path(__file__).parents[2] / "tests" / "fixtures" / "config.sample.yaml"
 runner = CliRunner()
 
 

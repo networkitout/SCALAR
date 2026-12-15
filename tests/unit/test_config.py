@@ -9,7 +9,7 @@ from scalar.detect.config_diff import diff_configs
 from scalar.detect.config_risk import load_risk_rules
 from scalar.runtime import Runtime
 
-EXAMPLE = Path(__file__).parents[2] / "deploy" / "config.example.yaml"
+EXAMPLE = Path(__file__).parents[2] / "tests" / "fixtures" / "config.sample.yaml"
 
 
 def test_example_config_is_valid() -> None:

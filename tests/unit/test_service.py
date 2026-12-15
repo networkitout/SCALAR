@@ -40,7 +40,7 @@ from tests.emulator.nitro import FakeNitro
 requires_peercred = pytest.mark.skipif(
     not hasattr(__import__("socket"), "SO_PEERCRED"), reason="needs Linux SO_PEERCRED")
 
-EXAMPLE = Path(__file__).parents[2] / "deploy" / "config.example.yaml"
+EXAMPLE = Path(__file__).parents[2] / "tests" / "fixtures" / "config.sample.yaml"
 BASE = "#NS14.1 Build 73.37\nset ns hostName ns-gw-01\n"
 
 
@@ -631,7 +631,7 @@ def test_crash_loop_reaches_the_failed_state() -> None:
     from configparser import ConfigParser
 
     unit = ConfigParser(interpolation=None, strict=False)
-    unit.read(EXAMPLE.parent / "scalar.service")
+    unit.read(Path(__file__).parents[2] / "deploy" / "scalar.service")
     interval = int(unit["Unit"]["StartLimitIntervalSec"])
     burst = int(unit["Unit"]["StartLimitBurst"])
     restart = int(unit["Service"]["RestartSec"].removesuffix("s"))

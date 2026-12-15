@@ -670,7 +670,7 @@ def test_tier_a_paths_are_all_in_the_policy() -> None:
 
 
 def test_device_snippet_prints_the_fim_account_only_when_enabled() -> None:
-    cfg = load_config(Path(__file__).parents[2] / "deploy" / "config.example.yaml")
+    cfg = load_config(Path(__file__).parents[2] / "tests" / "fixtures" / "config.sample.yaml")
     device = cfg.devices[0]
     assert "add system user sc_fim" not in appliance.device_snippet(cfg, device, "192.0.2.5")
     enabled = device.model_copy(update={"fim": DeviceFim(enabled=True)})

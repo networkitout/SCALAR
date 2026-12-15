@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+**Clean configuration on install.** `deploy/config.example.yaml` and
+`deploy/docker/config.docker.yaml` no longer ship placeholder appliances, an HA pair or
+notification destinations (SCALAR tried to deliver to the placeholders). Add your own in the
+file or the dashboard; the README shows each section's shape. Tests use
+`tests/fixtures/config.sample.yaml`.
+
+**Docker fixes.** A checkout made with a restrictive umask (for example 007) no longer stops
+`db` from starting: the PostgreSQL init script now comes from the image through a `db-initdb`
+volume instead of a bind mount, and every file the image copies has an explicit mode (this also
+lets rsyslog run `scalar-rotate-quarantine`). `deploy/docker/nginx-scalar.conf` and
+`nginx-scalar-install.sh` add HTTPS dashboard access on port 8443 alongside other sites.
+
 **Documentation.** The README now starts with installation: a table to choose between the
 native, Docker and Docker Desktop installs, a shared "What goes in config.yaml" guide, and
 numbered steps for each method. Fixes where the docs and files disagreed:
