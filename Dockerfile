@@ -21,8 +21,10 @@ RUN groupadd --system --gid 10001 scalar \
         /var/lib/scalar-key /export \
  && install -d -o 10001 -g 10001 -m 0750 /etc/scalar /var/log/scalar /run/scalar
 COPY --from=build /opt/scalar/venv /opt/scalar/venv
-COPY deploy/docker/config.docker.yaml /opt/scalar/config.docker.yaml
-COPY deploy/docker/init.sh /usr/local/bin/scalar-docker-init
+# Explicit modes: COPY keeps the checkout's bits, which a umask like 007 strips of o+r.
+COPY --chmod=0644 deploy/docker/config.docker.yaml /opt/scalar/config.docker.yaml
+COPY --chmod=0755 deploy/docker/init.sh /usr/local/bin/scalar-docker-init
+COPY --chmod=0755 deploy/docker/initdb/ /opt/scalar/initdb/
 ENV PATH=/opt/scalar/venv/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -44,9 +46,9 @@ RUN apt-get update \
  && if id syslog >/dev/null 2>&1; then usermod -u 10002 -g 10001 syslog; \
     else useradd --system --uid 10002 --gid 10001 --no-create-home \
         --shell /usr/sbin/nologin syslog; fi
-COPY deploy/docker/rsyslog.conf /etc/rsyslog.conf
-COPY deploy/docker/rotate-quarantine.sh /usr/local/bin/scalar-rotate-quarantine
-COPY deploy/docker/rsyslog-entrypoint.sh /usr/local/bin/scalar-rsyslog
+COPY --chmod=0644 deploy/docker/rsyslog.conf /etc/rsyslog.conf
+COPY --chmod=0755 deploy/docker/rotate-quarantine.sh /usr/local/bin/scalar-rotate-quarantine
+COPY --chmod=0755 deploy/docker/rsyslog-entrypoint.sh /usr/local/bin/scalar-rsyslog
 WORKDIR /
 ENTRYPOINT ["/usr/local/bin/scalar-rsyslog"]
 CMD []
