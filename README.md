@@ -428,6 +428,16 @@ place. In Docker, run `sudo docker compose restart web` after editing `config.ya
 The web service never receives the vault master key and can't read the vault or the raw
 archive.
 
+With nginx, [deploy/docker/nginx-scalar.conf](deploy/docker/nginx-scalar.conf) is a ready
+site. It listens on its own port, 8443, so it doesn't interfere with other sites on the
+host, and `public_url` then carries that port (`https://scalar.example.internal:8443`). If
+the host already serves another site with a certificate for the same host name, the install
+script reuses that certificate. It removes the new site again if `nginx -t` fails:
+
+```bash
+sudo sh deploy/docker/nginx-scalar-install.sh scalar.example.internal
+```
+
 ### Temporary internal HTTP (native only)
 
 For an explicitly trusted internal network, enable HTTP with a specific server IPv4 address
