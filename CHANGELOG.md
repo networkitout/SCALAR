@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+**Programmatic API.** A stable, read-only JSON API under `/api/v1` on the dashboard service,
+authenticated with expiring bearer tokens. *Platform* tokens belong to the installation and
+survive staff changes: administrators manage them under Users > API tokens or with `scalar web
+token-create | token-list | token-revoke`. *Personal* tokens belong to one account (My account >
+My API tokens), are capped at its role and stop working when it is disabled, deleted or
+its password changes. `viewer` tokens read daemon telemetry, devices, findings, events and redacted
+ns.conf history and diffs (also as plain text). `operator` tokens also read raw syslog from the
+archive, pulled appliance log files and hunt runs, through the audited daemon. Tokens cannot
+reach any `POST` route. See "Programmatic API" in the README.
+
 **Clean configuration on install.** `deploy/config.example.yaml` and
 `deploy/docker/config.docker.yaml` no longer ship placeholder appliances, an HA pair or
 notification destinations (SCALAR tried to deliver to the placeholders). Add your own in the

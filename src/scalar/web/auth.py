@@ -119,6 +119,9 @@ def update_user(
             raise AuthenticationError("user already exists")
         if previous is None and (encoded is None or remove):
             raise AuthenticationError("user does not exist")
+        if previous is None and username.casefold().startswith("api."):
+            # The daemon audit log attributes API token requests to "api.<token name>".
+            raise AuthenticationError("usernames starting with 'api.' are reserved for API tokens")
         if remove:
             users.pop(username)
         else:
@@ -150,6 +153,8 @@ class Session:
     version: str
     role: Role = "admin"
     authenticated_at: float = field(default_factory=time.monotonic)
+    # Set for API bearer-token sessions: the token's identifier. Such sessions are read-only.
+    token: str | None = None
 
 
 class AuthStore:
@@ -178,6 +183,10 @@ class AuthStore:
         users = load_accounts(self.path)
         self._cache = (stamp, users)
         return users
+
+    def accounts(self) -> dict[str, User]:
+        """Current accounts (cached until the user file changes)."""
+        return self._accounts()
 
     @staticmethod
     def _key(value: str) -> str:

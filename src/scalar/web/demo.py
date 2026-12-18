@@ -229,6 +229,16 @@ def preview_app() -> FastAPI:
                     ],
                     "blocked": [],
                 }
+            if action in ("tokens.list", "account.tokens"):
+                platform = {"id": "preview00001", "name": "siem-export", "kind": "platform",
+                            "owner": None, "role": "viewer", "created_at": now.isoformat(),
+                            "created_by": "preview-admin", "expired": False,
+                            "expires_at": (now + timedelta(days=90)).isoformat()}
+                personal = {**platform, "id": "preview00002", "name": "my-scripts",
+                            "kind": "personal", "owner": "Preview", "role": "operator",
+                            "created_by": "Preview"}
+                return {"items": [personal] if action == "account.tokens"
+                        else [platform, personal]}
             if action == "vault.status":
                 return {"entries": 1, "key_id": "preview-only", "backup_available": False}
             if action == "platform.status":

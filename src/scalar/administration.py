@@ -55,6 +55,15 @@ from scalar.store.snapshots import FileSnapshotStore
 from scalar.transport.nitro import AuthRejected, NitroError, PermissionDenied
 from scalar.transport.tls import PinMismatch, fetch_peer_cert
 from scalar.web.auth import AuthenticationError, Role, load_accounts, update_user
+from scalar.web.tokens import (
+    TOKEN_ACTIONS,
+    TokenError,
+    create_token,
+    list_tokens,
+    revoke_owned,
+    revoke_token,
+    token_for_actor,
+)
 
 _DEVICE_LOCKED = ("nsip", "ca_bundle", "nitro_port", "nitro_credential", "sweep_credential",
                   "ssh_hostkey", "mode")
@@ -102,6 +111,9 @@ ADMIN_ACTIONS = frozenset(
         "users.list",
         "users.save",
         "users.delete",
+        "tokens.list",
+        "tokens.create",
+        "tokens.revoke",
         "credentials.list",
         "credentials.save",
         "credentials.delete",
@@ -145,12 +157,16 @@ OPERATOR_ACTIONS = frozenset(
         "notifications.test",
     }
 )
-SELF_ACTIONS = frozenset({"account.password"})
+SELF_ACTIONS = frozenset(
+    {"account.password", "account.tokens", "account.tokens.create", "account.tokens.revoke"}
+)
 READ_ACTIONS = frozenset(
     {
         "settings.get",
         "settings.validate",
         "users.list",
+        "tokens.list",
+        "account.tokens",
         "credentials.list",
         "audit.list",
         "vault.status",
@@ -181,6 +197,15 @@ class Parameters(BaseModel):
 
 class Named(Parameters):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+class TokenName(Parameters):
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,39}$")
+
+
+class TokenCreate(TokenName):
+    role: Literal["viewer", "operator"] = "viewer"
+    days: int = Field(default=90, ge=1, le=365)
 
 
 class UserUpdate(Named):
@@ -332,6 +357,40 @@ class Administration:
     def users_path(self) -> Path:
         return self.rt.cfg.paths.state_dir / "web-users.json"
 
+    @property
+    def tokens_path(self) -> Path:
+        return self.rt.cfg.paths.state_dir / "api-tokens.json"
+
+    async def _tokens(self, request: ControlRequest, values: dict[str, Any]) -> dict[str, Any]:
+        """API token management: administrators manage platform tokens and revoke any token;
+        every account manages its own personal tokens, capped at its own role."""
+        action = request.action
+        personal = action.startswith("account.")
+        owner = request.actor if personal else None
+        if action in ("tokens.list", "account.tokens"):
+            Parameters.model_validate(values)
+            return {"items": await asyncio.to_thread(list_tokens, self.tokens_path, owner=owner)}
+        if action in ("tokens.revoke", "account.tokens.revoke"):
+            name = TokenName.model_validate(values).name
+            if not await asyncio.to_thread(revoke_token, self.tokens_path, name, owner=owner):
+                raise ControlError("API token not found", 404)
+            return {"revoked": name}
+        parameters = TokenCreate.model_validate(values)
+        account = None
+        if personal:
+            account = (await asyncio.to_thread(load_accounts, self.users_path))[request.actor]
+            if account.role == "viewer" and parameters.role != "viewer":
+                raise ControlError("A viewer account can only create viewer tokens", 403)
+        try:
+            value, token = await asyncio.to_thread(
+                create_token, self.tokens_path, parameters.name, parameters.role,
+                parameters.days, kind="personal" if personal else "platform", owner=account,
+                owner_name=request.actor if personal else "", created_by=request.actor)
+        except TokenError as exc:
+            raise ControlError(str(exc), 409) from None
+        # The value is returned once and never logged: _audit records only the token name.
+        return {"token": value, **token.summary(value.split("_")[1])}
+
     def _audit(self, request: ControlRequest, outcome: str, *,
                request_id: str = "", duration_ms: float | None = None,
                error: ControlError | None = None, error_type: str | None = None) -> None:
@@ -367,9 +426,12 @@ class Administration:
                     error=error, error_type=error_type,
                 )
 
-            accounts = await asyncio.to_thread(load_accounts, self.users_path)
+            token = await asyncio.to_thread(
+                token_for_actor, self.tokens_path, request.actor, self.users_path)
+            accounts = {} if token else await asyncio.to_thread(load_accounts, self.users_path)
             account = accounts.get(request.actor)
-            permitted = (
+            permitted = (token is not None and token.role == "operator"
+                         and request.action in TOKEN_ACTIONS) or (
                 account is not None
                 and account.enabled
                 and (
@@ -544,12 +606,15 @@ class Administration:
                 create_only=parameters.create,
             )
             return {"saved": parameters.name}
+        if action.startswith(("tokens.", "account.tokens")):
+            return await self._tokens(request, values)
         if action == "users.delete":
             parameters = Named.model_validate(values)
             if parameters.name == request.actor:
                 raise ControlError("You cannot delete your own account", 409)
             await asyncio.to_thread(update_user, self.users_path, parameters.name, remove=True)
-            return {"deleted": parameters.name}
+            revoked = await asyncio.to_thread(revoke_owned, self.tokens_path, parameters.name)
+            return {"deleted": parameters.name, "revoked_tokens": revoked}
         if action == "credentials.list":
             Parameters.model_validate(values)
             return await asyncio.to_thread(self._credentials)

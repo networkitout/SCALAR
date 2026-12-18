@@ -148,7 +148,56 @@ const AdminUI = (() => {
     if (!isAdmin()) return empty("Administrator access required", "Your account cannot manage users.", "lock-keyhole");
     const data = await call("users.list");
     const rows = data.items.map((user) => element("tr", {}, [element("td", { text: user.name }), element("td", {}, [badge(user.role)]), element("td", {}, [badge(user.enabled ? "online" : "disabled")]), element("td", { class: "row-actions" }, [iconButton("user-pen", `Edit user ${user.name}`, () => userForm(user), state.session.demo), iconButton("trash-2", `Delete user ${user.name}`, () => confirmAction("Delete user?", `Delete ${user.name} and revoke their sessions?`, async () => { await call("users.delete", { name: user.name }); toast("User deleted"); loadView(); }, "Delete user", true), state.session.demo || user.name === state.session.username)])]));
-    return element("div", {}, [heading("Users", "Web accounts and access roles", [primary("Add user", "user-plus", () => userForm(), state.session.demo)]), table(["Username", "Role", "Status", "Actions"], rows)]);
+    return element("div", {}, [heading("Users", "Web accounts and access roles", [primary("Add user", "user-plus", () => userForm(), state.session.demo)]), table(["Username", "Role", "Status", "Actions"], rows), await tokenSection(true)]);
+  }
+
+  // API tokens. Platform tokens belong to SCALAR (administrators manage them; they survive
+  // staff changes). Personal tokens belong to one account and stop working when it is
+  // disabled or deleted. Token values are shown once, at creation.
+  async function tokenSection(admin) {
+    const listAction = admin ? "tokens.list" : "account.tokens";
+    const revokeAction = admin ? "tokens.revoke" : "account.tokens.revoke";
+    const create = admin
+      ? primary("Create platform token", "key-round", () => tokenForm("tokens.create", true), state.session.demo)
+      : primary("Create personal token", "key-round", () => tokenForm("account.tokens.create", false), state.session.demo);
+    const note = element("p", { class: "table-note", text: admin
+      ? "Platform tokens are owned by SCALAR, not a person: use them for SIEM, SOAR and monitoring integrations. Personal tokens belong to one user and stop working when that user is disabled or deleted. All tokens are read-only."
+      : `Personal tokens act as you through the read-only API at ${location.origin}/api/v1. They stop working if your account is disabled or deleted, and never exceed your current role.` });
+    let data;
+    try { data = await call(listAction); }
+    catch (error) { return section(admin ? "API tokens" : "My API tokens", [note, errorBox(error)], create); }
+    const rows = data.items.map((token) => element("tr", {}, [
+      element("td", {}, [element("strong", { text: token.name }), element("span", { class: "record-subtitle", text: token.kind === "personal" ? `Personal / ${token.owner}` : "Platform" })]),
+      element("td", {}, [badge(token.role, "info")]),
+      element("td", {}, [token.expired ? badge("expired", "high") : badge("active", "online")]),
+      element("td", { class: "nowrap", text: stamp(token.expires_at) }),
+      element("td", { text: `${stamp(token.created_at)} by ${token.created_by || "CLI"}` }),
+      element("td", { class: "row-actions" }, [iconButton("trash-2", `Revoke token ${token.name}`, () => confirmAction("Revoke API token?", `Revoke ${token.name}? Requests using it fail immediately.`, async () => { await call(revokeAction, { name: token.name }); toast("Token revoked"); loadView(); }, "Revoke token", true), state.session.demo)]),
+    ]));
+    const body = rows.length ? table(["Token", "Role", "Status", "Expires", "Created", "Actions"], rows) : empty("No API tokens", admin ? "Create a platform token for an integration, or let users create personal tokens from My account." : "Create a token to call the API from scripts.", "key-round");
+    return section(admin ? "API tokens" : "My API tokens", [note, body], create);
+  }
+
+  function tokenForm(action, platform) {
+    const name = field("Token name", "text", "", { required: true, maxLength: 40, pattern: "[a-z0-9][a-z0-9-]{0,39}" });
+    const roles = state.session.role === "viewer" && !platform ? [["viewer", "Viewer: telemetry, findings, events, ns.conf"]] : [["viewer", "Viewer: telemetry, findings, events, ns.conf"], ["operator", "Operator: also raw logs and hunts"]];
+    const role = field("Access", "select", "viewer", { choices: roles });
+    const days = field("Expires after (days)", "number", "90", { required: true, min: 1, max: 365, step: 1 });
+    const hint = element("p", { class: "table-note", text: "Lower-case letters, digits and hyphens. Name it after where it is used, for example siem-export." });
+    dialog(platform ? "Create platform token" : "Create personal token", [name.wrapper, hint, role.wrapper, days.wrapper], "Create token", async () => {
+      const result = await call(action, { name: name.value(), role: role.value(), days: Number(days.value()) });
+      loadView();
+      showToken(result);
+    });
+  }
+
+  function showToken(result) {
+    const value = field("Token", "text", result.token, {});
+    value.input.readOnly = true;
+    value.input.classList.add("mono");
+    const copy = element("button", { type: "button", class: "secondary-button", onclick: async () => { try { await navigator.clipboard.writeText(result.token); toast("Token copied"); } catch { value.input.select(); toast("Select the token and copy it"); } } }, [icon("copy"), "Copy token"]);
+    const example = element("pre", { text: `curl -H "Authorization: Bearer $SCALAR_TOKEN" ${location.origin}/api/v1/status` });
+    dialog(`Token ${result.name} created`, [notice("Copy this token now. It is not stored and cannot be shown again."), value.wrapper, copy, element("p", { class: "table-note", text: `${human(result.role)} access, expires ${stamp(result.expires_at)}. Example:` }), example], "Done", async () => { value.input.value = ""; }, { wide: true, onClose: () => { value.input.value = ""; } });
   }
 
   function userForm(user = null) {
@@ -423,7 +472,7 @@ const AdminUI = (() => {
     const messages = element("div", { role: "alert" });
     const form = element("form", { class: "account-form" }, [current.wrapper, password.wrapper, confirmation.wrapper, messages, element("button", { type: "submit", class: "primary-button", disabled: state.session.demo }, [icon("key-round"), "Change password"])]);
     form.addEventListener("submit", async (event) => { event.preventDefault(); if (password.value() !== confirmation.value()) { messages.replaceChildren(notice("Passwords do not match", true)); return; } try { await call("account.password", { current_password: current.value(), password: password.value() }); showLogin(); toast("Password changed. Sign in again."); } catch (error) { messages.replaceChildren(errorBox(error)); } });
-    return element("div", {}, [heading("My account", `${state.session.username} / ${human(state.session.role)}`), form]);
+    return element("div", {}, [heading("My account", `${state.session.username} / ${human(state.session.role)}`), form, await tokenSection(false)]);
   }
 
   function huntResults(result, savedRun = null) {

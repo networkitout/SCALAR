@@ -416,7 +416,7 @@ sudo docker compose exec scalar scalar web user-set admin     # Docker
 ```
 
 Repeat `web user-set <name>` to add an administrator or reset a password; existing sessions
-for that user end. After the first account, manage users and roles from **Users** in the
+and personal API tokens for that user end. After the first account, manage users and roles from **Users** in the
 dashboard.
 
 **2. Start it** (native only; in Docker the `web` container is already running):
@@ -507,6 +507,76 @@ scalar web preview --port 8081
 
 Open http://127.0.0.1:8081. **Preview is anonymous, uses isolated sample data, and cannot
 contact appliances or send notifications. It is not live monitoring.** Stop it with Ctrl+C.
+
+## Programmatic API
+
+The dashboard service also serves a stable, read-only JSON API under `/api/v1` for scripts,
+SIEM/SOAR jobs and monitoring tools. It is reached the same way as the dashboard (loopback,
+SSH tunnel or the HTTPS reverse proxy). Every route is `GET` and reads only data SCALAR has
+already collected: no route contacts an appliance or changes anything.
+
+**Tokens.** There are two kinds, and both are read-only:
+
+- **Platform tokens** belong to the SCALAR installation, not to a person, so integrations keep
+  working when staff change. Administrators create them under **Users > API tokens** in the
+  dashboard, or with the CLI below.
+- **Personal tokens** belong to one dashboard account. Anyone signed in creates their own
+  under **My account > My API tokens**. They stop working as soon as the account is disabled or
+  deleted (deleting it also removes them) or its password is changed or reset, and never grant
+  more than the account's current role. A viewer can only create viewer tokens; there is a limit of 10 per account.
+
+Every token expires (1-365 days, default 90), is shown once, and is stored only as a hash in
+`/var/lib/scalar/api-tokens.json`. Creating one in the dashboard asks for your password again
+if you signed in more than ten minutes ago. Administrators see and can revoke every token. Each
+token has one of two roles:
+
+| Role | Can read |
+|---|---|
+| `viewer` | daemon status and telemetry, devices, health, delivery, findings, parsed events, redacted ns.conf history and diffs |
+| `operator` | everything above, plus raw syslog from the archive, pulled appliance log files and hunt runs |
+
+There are no administrator tokens, and a token can never call a `POST` route.
+
+```bash
+sudo scalar web token-create grafana --role viewer --days 90               # platform token, native
+sudo docker compose exec scalar scalar web token-create soar --role operator   # Docker
+sudo scalar web token-list                                                 # platform and personal
+sudo scalar web token-revoke grafana
+```
+
+**Call it** with `Authorization: Bearer <token>`. A signed-in dashboard session works too.
+
+```bash
+export SCALAR_TOKEN=scalar_...
+curl -sH "Authorization: Bearer $SCALAR_TOKEN" http://127.0.0.1:8080/api/v1/status
+curl -sH "Authorization: Bearer $SCALAR_TOKEN" \
+  "http://127.0.0.1:8080/api/v1/devices/ns-gw-01/config/latest?format=text" > ns.conf
+curl -sH "Authorization: Bearer $SCALAR_TOKEN" \
+  "http://127.0.0.1:8080/api/v1/findings?minimum=high&days=1&limit=500"
+```
+
+| Route | Returns |
+|---|---|
+| `/api/v1` | the caller, its role, and the route list |
+| `/api/v1/openapi.json` | the OpenAPI schema for these routes |
+| `/api/v1/status` | the daemon's latest sample: state, warnings, per-device NITRO, syslog feed and source coverage, CVE exposure and file-integrity health, notification health, host resources, advisory-data age, archive chain heads |
+| `/api/v1/overview`, `/health`, `/delivery` | the dashboard's overview, platform diagnostics and notification backlog |
+| `/api/v1/devices`, `/devices/{name}` | inventory with live health, exposure posture and file-integrity state |
+| `/api/v1/findings` | findings, newest first (`days`, `minimum`, `device`, `category`, `query`, `offset`, `limit` up to 500) |
+| `/api/v1/events` | parsed log events (`days`, `device`, `query`, `offset`, `limit`) |
+| `/api/v1/devices/{name}/config` | ns.conf snapshot history (`kind=running` or `saved`) |
+| `/api/v1/devices/{name}/config/latest`, `/config/{index}` | one snapshot with its diff from the previous one, or from `compare`; `format=text` returns only the ns.conf |
+| `/api/v1/devices/{name}/archive` *(operator)* | raw syslog lines from the tamper-evident archive (`days`, `query`, `limit` up to 1000) |
+| `/api/v1/devices/{name}/archive/verify` *(operator)* | verifies the archive hash chain and returns its head |
+| `/api/v1/devices/{name}/logs`, `/logs/{source}` *(operator)* | appliance log files already pulled (`nslog`, `bashlog`, `httpaccess`, ...); `format=text` for the raw file |
+| `/api/v1/hunts`, `/hunts/{id}` *(operator)* | IOC hunt runs and their results |
+
+ns.conf text is always redacted (passwords, keys and every vault secret are replaced), as in
+the dashboard. Raw-log routes go through the monitoring daemon, which records each request in
+its audit log as `api.<token name>`. After 20 invalid tokens in five minutes, requests from
+that address get `429` for five minutes. `api.` is reserved, so new dashboard user names
+cannot start with it. Token creation and revocation also appear in the audit log, with the
+token name only.
 
 ## Upgrade
 

@@ -18,6 +18,7 @@ from scalar.store.database import Database
 from scalar.transport.nitro import PermissionDenied
 from scalar.transport.tls import PinMismatch
 from scalar.web.auth import load_accounts, set_password, update_user
+from scalar.web.tokens import create_token, revoke_token
 from tests.emulator.nitro import FakeNitro
 
 PASSWORD = "administration-test-password"
@@ -353,6 +354,94 @@ async def test_role_and_action_allowlist_enforced_daemon_side(admin) -> None:  #
             await call(handler, "settings.get", actor=actor)
     with pytest.raises(ControlError, match="not permitted"):
         await call(handler, "shell", {"command": "whoami"})
+
+
+async def test_api_token_actors_are_authorized_daemon_side(admin, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    handler, _fake = admin
+    tokens = tmp_path / "api-tokens.json"
+    create_token(tokens, "soar", "operator", 30)
+    create_token(tokens, "grafana", "viewer", 30)
+    listed = await call(handler, "logs.list", {"device": "gateway"}, actor="api.soar")
+    assert listed["device"] == "gateway" and listed["items"][0]["source"] == "nslog"
+    assert (await call(handler, "hunts.list", {}, actor="api.soar"))["items"] == []
+    for actor, action, parameters in (
+        ("api.soar", "logs.fetch", {"device": "gateway"}),   # contacts the appliance
+        ("api.soar", "device.poll", {"device": "gateway"}),
+        ("api.soar", "settings.get", {}),
+        ("api.grafana", "logs.list", {"device": "gateway"}),  # viewer token
+        ("api.unknown", "logs.list", {"device": "gateway"}),
+    ):
+        with pytest.raises(ControlError, match="not permitted"):
+            await call(handler, action, parameters, actor=actor)
+    revoke_token(tokens, "soar")
+    with pytest.raises(ControlError, match="not permitted"):
+        await call(handler, "logs.list", {"device": "gateway"}, actor="api.soar")
+    tokens.write_text("not json")
+    with pytest.raises(ControlError, match="not permitted"):
+        await call(handler, "logs.list", {"device": "gateway"}, actor="api.soar")
+    assert (await call(handler, "settings.get"))  # web accounts are unaffected
+    audit = (tmp_path / "administration.jsonl").read_text()
+    assert '"actor": "api.soar", "action": "logs.list", "outcome": "requested"' in audit
+
+
+async def test_platform_and_personal_token_management(admin, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    handler, _fake = admin
+    created = await call(handler, "tokens.create", {"name": "siem", "role": "operator", "days": 30})
+    assert created["token"].startswith("scalar_") and created["kind"] == "platform"
+    assert created["owner"] is None and created["created_by"] == "admin"
+    mine = await call(handler, "account.tokens.create", {"name": "ops-laptop", "role": "operator"},
+                      actor="operator")
+    assert mine["kind"] == "personal" and mine["owner"] == "operator"
+    viewer = await call(handler, "account.tokens.create", {"name": "viewer-script"},
+                        actor="viewer")
+    assert viewer["role"] == "viewer"
+    with pytest.raises(ControlError, match="viewer account can only create viewer tokens"):
+        await call(handler, "account.tokens.create", {"name": "escalate", "role": "operator"},
+                   actor="viewer")
+    with pytest.raises(ControlError, match="already exists"):
+        await call(handler, "account.tokens.create", {"name": "siem"}, actor="operator")
+    # Values are never listed or written to the audit log.
+    listing = await call(handler, "tokens.list")
+    assert {item["name"] for item in listing["items"]} == {"siem", "ops-laptop", "viewer-script"}
+    assert "digest" not in json.dumps(listing) and created["token"] not in json.dumps(listing)
+    audit = (tmp_path / "administration.jsonl").read_text()
+    for value in (created["token"], mine["token"], viewer["token"]):
+        assert value not in audit and value.split("_")[2] not in (tmp_path / "api-tokens.json").read_text()
+    own = await call(handler, "account.tokens", actor="operator")
+    assert [item["name"] for item in own["items"]] == ["ops-laptop"]
+    # Only administrators manage other tokens; accounts revoke only their own personal ones.
+    for actor in ("viewer", "operator"):
+        for action, parameters in (("tokens.list", {}), ("tokens.create", {"name": "x"}),
+                                   ("tokens.revoke", {"name": "siem"})):
+            with pytest.raises(ControlError, match="not permitted"):
+                await call(handler, action, parameters, actor=actor)
+    for name in ("siem", "viewer-script"):
+        with pytest.raises(ControlError, match="not found"):
+            await call(handler, "account.tokens.revoke", {"name": name}, actor="operator")
+    # Token actors cannot manage tokens at all.
+    with pytest.raises(ControlError, match="not permitted"):
+        await call(handler, "account.tokens.create", {"name": "y"}, actor="api.ops-laptop")
+    assert await call(handler, "account.tokens.revoke", {"name": "ops-laptop"},
+                      actor="operator") == {"revoked": "ops-laptop"}
+    assert await call(handler, "tokens.revoke", {"name": "siem"}) == {"revoked": "siem"}
+    # Deleting an account removes its personal tokens.
+    assert (await call(handler, "users.delete", {"name": "viewer"}))["revoked_tokens"] == 1
+    assert (await call(handler, "tokens.list"))["items"] == []
+
+
+async def test_personal_token_follows_its_owner_daemon_side(admin, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    handler, _fake = admin
+    await call(handler, "account.tokens.create", {"name": "ops-laptop", "role": "operator"},
+               actor="operator")
+    assert await call(handler, "logs.list", {"device": "gateway"}, actor="api.ops-laptop")
+    update_user(tmp_path / "web-users.json", "operator", role="viewer")
+    with pytest.raises(ControlError, match="not permitted"):  # capped at the owner's role
+        await call(handler, "logs.list", {"device": "gateway"}, actor="api.ops-laptop")
+    update_user(tmp_path / "web-users.json", "operator", role="operator")
+    assert await call(handler, "logs.list", {"device": "gateway"}, actor="api.ops-laptop")
+    update_user(tmp_path / "web-users.json", "operator", password=PASSWORD + "-reset")
+    with pytest.raises(ControlError, match="not permitted"):  # a password reset ends it
+        await call(handler, "logs.list", {"device": "gateway"}, actor="api.ops-laptop")
 
 
 async def test_settings_validate_save_and_conflict(admin) -> None:  # type: ignore[no-untyped-def]

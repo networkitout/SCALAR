@@ -160,7 +160,73 @@ def web_user_set(username: str,
         _fail(str(exc))
     _chown_service(path, service_user)
     _chown_service(path.with_suffix(".lock"), service_user)
-    typer.echo(f"Web account {username!r} saved. Existing sessions for this user are invalidated.")
+    typer.echo(f"Web account {username!r} saved. "
+               "Existing sessions and personal API tokens for this user are invalidated.")
+
+
+@web_app.command("token-create")
+def web_token_create(
+    name: str,
+    role: Annotated[str, typer.Option(help="viewer (telemetry, findings, ns.conf) or operator "
+                                           "(adds raw logs and hunts)")] = "viewer",
+    days: Annotated[int, typer.Option(help="Lifetime in days (1-365)")] = 90,
+    service_user: Annotated[str, typer.Option()] = "scalar",
+) -> None:
+    """Create a read-only platform API token for /api/v1 (not tied to any user). It is printed
+    once and cannot be shown again. Users create personal tokens in the dashboard."""
+    from scalar.web.tokens import TokenError, create_token
+
+    if role not in ("viewer", "operator"):
+        _fail("--role must be viewer or operator; API tokens never carry the admin role")
+    path = _cfg().paths.state_dir / "api-tokens.json"
+    try:
+        value, token = create_token(path, name, "operator" if role == "operator" else "viewer",
+                                    days, created_by=_actor())
+    except TokenError as exc:
+        _fail(str(exc))
+    _chown_service(path, service_user)
+    _chown_service(path.with_suffix(".lock"), service_user)
+    typer.echo(f"API token {name!r} ({token.role}) expires {token.expires_at[:10]}. "
+               "Store it now; it is not shown again:", err=True)
+    typer.echo(value)
+
+
+@web_app.command("token-list")
+def web_token_list() -> None:
+    """List API tokens (names, roles and expiry; never the token values)."""
+    from datetime import UTC, datetime
+
+    from scalar.web.tokens import TokenError, load_tokens
+
+    try:
+        tokens = load_tokens(_cfg().paths.state_dir / "api-tokens.json")
+    except (OSError, ValueError, TokenError) as exc:
+        _fail(f"cannot read API tokens: {exc}")
+    if not tokens:
+        typer.echo("No API tokens.")
+        return
+    now = datetime.now(UTC)
+    for identity, token in sorted(tokens.items(), key=lambda item: item[1].name):
+        state = "EXPIRED" if token.expired(now) else "active"
+        kind = f"personal:{token.owner}" if token.kind == "personal" else "platform"
+        typer.echo(f"{token.name:<40} {kind:<24} {token.role:<9} {state:<8} "
+                   f"expires {token.expires_at[:10]}  id {identity}  "
+                   f"created {token.created_at[:10]} by {token.created_by}")
+
+
+@web_app.command("token-revoke")
+def web_token_revoke(name: str,
+                     service_user: Annotated[str, typer.Option()] = "scalar") -> None:
+    """Revoke any API token (platform or personal) by name; requests using it fail at once."""
+    from scalar.web.tokens import revoke_token
+
+    path = _cfg().paths.state_dir / "api-tokens.json"
+    revoked = revoke_token(path, name)
+    if path.with_suffix(".lock").exists():
+        _chown_service(path.with_suffix(".lock"), service_user)
+    if not revoked:
+        _fail(f"no API token named {name!r}")
+    typer.echo(f"API token {name!r} revoked.")
 
 
 @web_app.command("serve")
