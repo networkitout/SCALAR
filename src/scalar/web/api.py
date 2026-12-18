@@ -27,7 +27,8 @@ Format = Literal["json", "text"]
 
 class AdministrationClient(Protocol):
     async def call(self, actor: str, action: str,
-                   parameters: dict[str, Any] | None = None) -> dict[str, Any]: ...
+                   parameters: dict[str, Any] | None = None, *,
+                   token: str | None = None) -> dict[str, Any]: ...
 
 
 def build_router(current: Callable[[], WebData], session: Callable[..., Session],
@@ -53,7 +54,8 @@ def build_router(current: Callable[[], WebData], session: Callable[..., Session]
         raise HTTPException(404, "Device not found")
 
     async def daemon(caller: Session, action: str, parameters: dict[str, Any]) -> dict[str, Any]:
-        return await administration.call(caller.username, action, parameters)
+        return await administration.call(caller.username, action, parameters,
+                                         token=caller.token)
 
     @router.get("")
     def index(caller: Caller) -> dict[str, Any]:

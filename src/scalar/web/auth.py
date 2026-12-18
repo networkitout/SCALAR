@@ -107,6 +107,9 @@ def update_user(
         raise AuthenticationError(
             "username must be 1-64 letters, digits, dots, underscores or hyphens"
         )
+    if username.lower().startswith("api.") and not remove:
+        # api.<name> identifies an API token to the daemon; an account must not share it.
+        raise AuthenticationError("usernames starting with 'api.' are reserved for API tokens")
     if password is not None and not 16 <= len(password) <= 256:
         raise AuthenticationError("password must be between 16 and 256 characters")
     if role is not None and role not in ("admin", "operator", "viewer"):

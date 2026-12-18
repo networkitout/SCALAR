@@ -11,6 +11,8 @@ from pathlib import Path
 import httpx
 
 from scalar.config import DEFAULT_CONFIG_PATH, Config, Device
+from scalar.parse.nsconf import redact_config
+from scalar.redact import registry
 from scalar.secrets.base import Credential
 from scalar.secrets.key_file import key_file_path, read_key_file
 from scalar.secrets.resolver import CredentialRef, LockoutGuard, Resolver
@@ -69,6 +71,14 @@ class ReloadingVaultProvider:
     def get(self, name: str) -> Credential:
         return self.vault.get(name)
 
+    def register_all(self) -> str:
+        """Register every vault secret with the redaction registry (creating a Credential
+        does) and return an identifier of this vault state, for re-scrubbing on change."""
+        vault = self.vault
+        for name in vault.names():
+            vault.get(name)
+        return ":".join(str(part) for part in self._stamp or ())
+
 
 @dataclass
 class Runtime:
@@ -81,6 +91,11 @@ class Runtime:
     _provider: ReloadingVaultProvider | None = field(default=None, init=False)
     _resolver: Resolver | None = field(default=None, init=False)
     _device_locks: dict[str, asyncio.Lock] = field(default_factory=dict, init=False)
+
+    def config_scrubber(self, text: str) -> str:
+        """Redact a config and remove every vault secret (daemon side: it holds the vault)."""
+        self.provider.register_all()
+        return registry.scrub(redact_config(text))
 
     def device_lock(self, name: str) -> asyncio.Lock:
         return self._device_locks.setdefault(name, asyncio.Lock())

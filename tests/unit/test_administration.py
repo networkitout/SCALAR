@@ -341,9 +341,9 @@ def admin(tmp_path: Path):  # type: ignore[no-untyped-def]
     return Administration(runtime, database), fake
 
 
-async def call(admin, action: str, parameters=None, actor: str = "admin"):  # type: ignore[no-untyped-def]
+async def call(admin, action: str, parameters=None, actor: str = "admin", token=None):  # type: ignore[no-untyped-def]
     return await admin.execute(
-        ControlRequest(actor=actor, action=action, parameters=parameters or {})
+        ControlRequest(actor=actor, action=action, parameters=parameters or {}, token=token)
     )
 
 
@@ -359,26 +359,34 @@ async def test_role_and_action_allowlist_enforced_daemon_side(admin) -> None:  #
 async def test_api_token_actors_are_authorized_daemon_side(admin, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
     handler, _fake = admin
     tokens = tmp_path / "api-tokens.json"
-    create_token(tokens, "soar", "operator", 30)
-    create_token(tokens, "grafana", "viewer", 30)
-    listed = await call(handler, "logs.list", {"device": "gateway"}, actor="api.soar")
+    soar = create_token(tokens, "soar", "operator", 30)[0].split("_")[1]
+    grafana = create_token(tokens, "grafana", "viewer", 30)[0].split("_")[1]
+    listed = await call(handler, "logs.list", {"device": "gateway"}, actor="api.soar",
+                        token=soar)
     assert listed["device"] == "gateway" and listed["items"][0]["source"] == "nslog"
-    assert (await call(handler, "hunts.list", {}, actor="api.soar"))["items"] == []
-    for actor, action, parameters in (
-        ("api.soar", "logs.fetch", {"device": "gateway"}),   # contacts the appliance
-        ("api.soar", "device.poll", {"device": "gateway"}),
-        ("api.soar", "settings.get", {}),
-        ("api.grafana", "logs.list", {"device": "gateway"}),  # viewer token
-        ("api.unknown", "logs.list", {"device": "gateway"}),
+    assert (await call(handler, "hunts.list", {}, actor="api.soar", token=soar))["items"] == []
+    for actor, token, action, parameters in (
+        ("api.soar", soar, "logs.fetch", {"device": "gateway"}),   # contacts the appliance
+        ("api.soar", soar, "device.poll", {"device": "gateway"}),
+        ("api.soar", soar, "settings.get", {}),
+        ("api.grafana", grafana, "logs.list", {"device": "gateway"}),  # viewer token
+        ("api.unknown", soar, "logs.list", {"device": "gateway"}),  # another token's ID
+        ("api.soar", None, "logs.list", {"device": "gateway"}),  # a name is not enough
+        ("admin", soar, "settings.get", {}),  # a token ID never stands for an account
     ):
         with pytest.raises(ControlError, match="not permitted"):
-            await call(handler, action, parameters, actor=actor)
+            await call(handler, action, parameters, actor=actor, token=token)
+    # Revoked, then replaced under the same name: the old ID gets nothing.
     revoke_token(tokens, "soar")
+    replacement = create_token(tokens, "soar", "operator", 30)[0].split("_")[1]
     with pytest.raises(ControlError, match="not permitted"):
-        await call(handler, "logs.list", {"device": "gateway"}, actor="api.soar")
+        await call(handler, "logs.list", {"device": "gateway"}, actor="api.soar", token=soar)
+    assert await call(handler, "logs.list", {"device": "gateway"}, actor="api.soar",
+                      token=replacement)
     tokens.write_text("not json")
     with pytest.raises(ControlError, match="not permitted"):
-        await call(handler, "logs.list", {"device": "gateway"}, actor="api.soar")
+        await call(handler, "logs.list", {"device": "gateway"}, actor="api.soar",
+                   token=replacement)
     assert (await call(handler, "settings.get"))  # web accounts are unaffected
     audit = (tmp_path / "administration.jsonl").read_text()
     assert '"actor": "api.soar", "action": "logs.list", "outcome": "requested"' in audit
@@ -431,17 +439,22 @@ async def test_platform_and_personal_token_management(admin, tmp_path: Path) -> 
 
 async def test_personal_token_follows_its_owner_daemon_side(admin, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
     handler, _fake = admin
-    await call(handler, "account.tokens.create", {"name": "ops-laptop", "role": "operator"},
-               actor="operator")
-    assert await call(handler, "logs.list", {"device": "gateway"}, actor="api.ops-laptop")
+    created = await call(handler, "account.tokens.create",
+                         {"name": "ops-laptop", "role": "operator"}, actor="operator")
+    token = created["id"]
+    assert await call(handler, "logs.list", {"device": "gateway"}, actor="api.ops-laptop",
+                   token=token)
     update_user(tmp_path / "web-users.json", "operator", role="viewer")
     with pytest.raises(ControlError, match="not permitted"):  # capped at the owner's role
-        await call(handler, "logs.list", {"device": "gateway"}, actor="api.ops-laptop")
+        await call(handler, "logs.list", {"device": "gateway"}, actor="api.ops-laptop",
+                   token=token)
     update_user(tmp_path / "web-users.json", "operator", role="operator")
-    assert await call(handler, "logs.list", {"device": "gateway"}, actor="api.ops-laptop")
+    assert await call(handler, "logs.list", {"device": "gateway"}, actor="api.ops-laptop",
+                   token=token)
     update_user(tmp_path / "web-users.json", "operator", password=PASSWORD + "-reset")
     with pytest.raises(ControlError, match="not permitted"):  # a password reset ends it
-        await call(handler, "logs.list", {"device": "gateway"}, actor="api.ops-laptop")
+        await call(handler, "logs.list", {"device": "gateway"}, actor="api.ops-laptop",
+                   token=token)
 
 
 async def test_settings_validate_save_and_conflict(admin) -> None:  # type: ignore[no-untyped-def]
@@ -641,3 +654,16 @@ async def test_plaintext_transports_produce_warnings(admin) -> None:  # type: ig
     candidate = Config.model_validate(document)
     warnings = handler._settings_warnings(candidate)
     assert any("plaintext TCP" in warning for warning in warnings)
+
+
+async def test_accounts_cannot_take_an_api_token_actor_name(admin, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    handler, _fake = admin
+    with pytest.raises(ControlError, match="reserved for API tokens"):
+        await call(handler, "users.save", {"name": "api.soar", "password": PASSWORD,
+                                           "role": "admin", "enabled": True, "create": True})
+    # A legacy account with such a name is never authorized through the daemon.
+    users = json.loads((tmp_path / "web-users.json").read_text())
+    users["users"]["api.legacy"] = dict(users["users"]["admin"])
+    (tmp_path / "web-users.json").write_text(json.dumps(users))
+    with pytest.raises(ControlError, match="not permitted"):
+        await call(handler, "settings.get", actor="api.legacy")

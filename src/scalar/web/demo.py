@@ -15,7 +15,9 @@ from scalar.control import ControlError
 from scalar.detect.findings import Finding
 from scalar.detect.rules import load_rules
 from scalar.detect.severity import Severity
+from scalar.parse.nsconf import redact_config
 from scalar.parse.nslog import parse_line
+from scalar.redact import registry
 from scalar.store.database import Database, IndexedEvent
 from scalar.store.snapshots import FileSnapshotStore
 from scalar.web.app import create_app
@@ -125,7 +127,8 @@ def preview_app() -> FastAPI:
         database.delivery_result(
             delivery, "Connection to SMTP relay timed out" if delivery.sink == "smtp" else None, now
         )
-    snapshots = FileSnapshotStore(root / "configs")
+    snapshots = FileSnapshotStore(root / "configs",
+                                  scrubber=lambda text: registry.scrub(redact_config(text)))
     for name in names:
         config = f"set ns hostName {name}\nadd lb vserver storefront HTTP 192.0.2.80 80\n"
         snapshots.put(name, "running", config, at=now - timedelta(days=2))
@@ -199,7 +202,8 @@ def preview_app() -> FastAPI:
 
     class PreviewControl:
         async def call(
-            self, actor: str, action: str, parameters: dict[str, object] | None = None
+            self, actor: str, action: str, parameters: dict[str, object] | None = None, *,
+            token: str | None = None,
         ) -> dict[str, object]:
             if action == "settings.get":
                 return {

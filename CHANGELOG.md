@@ -40,6 +40,18 @@ ns.conf history and diffs (also as plain text). `operator` tokens also read raw 
 archive, pulled appliance log files and hunt runs, through the audited daemon. Tokens cannot
 reach any `POST` route. See "Programmatic API" in the README.
 
+**Review fixes for the API and Docker HTTPS site.**
+- The daemon writes a redacted, vault-scrubbed copy of every ns.conf snapshot; the dashboard
+  and `/api/v1` serve only those (the web service never has vault secrets to scrub with).
+- Daemon calls on behalf of an API token carry the token ID the web service verified. A
+  revoked or replaced token gets nothing, an `api.` name is never an account, and new
+  account names cannot start with `api.`.
+- API tokens are accepted only under `/api/v1`, not on the dashboard's routes.
+- A malformed token file is rejected cleanly; failed-token tracking keeps 20 entries per address.
+- `nginx-scalar.conf` uses `listen ... ssl http2` (Ubuntu 24.04's nginx 1.24 rejects
+  `http2 on;`), and `nginx-scalar-install.sh` restores the previous SCALAR site if `nginx -t`
+  fails on a rerun.
+
 **Clean configuration on install.** `deploy/config.example.yaml` and
 `deploy/docker/config.docker.yaml` no longer ship placeholder appliances, an HA pair or
 notification destinations (SCALAR tried to deliver to the placeholders). Add your own in the

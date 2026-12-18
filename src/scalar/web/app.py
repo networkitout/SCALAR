@@ -49,7 +49,8 @@ class ReauthenticationBody(BaseModel):
 
 class AdministrationClient(Protocol):
     async def call(self, actor: str, action: str,
-                   parameters: dict[str, Any] | None = None) -> dict[str, Any]: ...
+                   parameters: dict[str, Any] | None = None, *,
+                   token: str | None = None) -> dict[str, Any]: ...
 
 
 def create_app(cfg: Config, database: Database | None = None, *, demo: bool = False,
@@ -134,6 +135,20 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
         return response
 
     def session(request: Request) -> Session:
+        """Dashboard routes: the signed-in browser session only. A bearer token is never
+        accepted here, so tokens reach nothing outside /api/v1."""
+        if demo:
+            return Session("Preview", "preview", float("inf"), "preview")
+        try:
+            current = auth.session(request.cookies.get(COOKIE, ""))
+        except (OSError, ValueError):
+            raise HTTPException(503, "Web authentication is unavailable") from None
+        if current is None:
+            raise HTTPException(401, "Sign in required")
+        return current
+
+    def api_session(request: Request) -> Session:
+        """/api/v1: a bearer API token, or the signed-in browser session."""
         if demo:
             return Session("Preview", "preview", float("inf"), "preview")
         scheme, _, value = request.headers.get("authorization", "").partition(" ")
@@ -151,13 +166,7 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
                 raise HTTPException(503, "API authentication is unavailable") from None
             return Session(token.actor, "", float("inf"), identity, token.role,
                            authenticated_at=float("-inf"), token=identity)
-        try:
-            current = auth.session(request.cookies.get(COOKIE, ""))
-        except (OSError, ValueError):
-            raise HTTPException(503, "Web authentication is unavailable") from None
-        if current is None:
-            raise HTTPException(401, "Sign in required")
-        return current
+        return session(request)
 
     def mutation(request: Request, current: Annotated[Session, Depends(session)]) -> Session:
         if demo:
@@ -361,7 +370,7 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
             "version": __version__,
         }
 
-    app.include_router(build_router(lambda: data, session, administration))
+    app.include_router(build_router(lambda: data, api_session, administration))
 
     @app.get("/")
     def index() -> FileResponse:

@@ -66,6 +66,9 @@ from scalar.transport.ssh import SshError
 from scalar.transport.tls import PinMismatch, fetch_peer_cert
 from scalar.web.auth import AuthenticationError, Role, load_accounts, update_user
 from scalar.web.tokens import (
+    ACTOR_PREFIX as TOKEN_ACTOR_PREFIX,
+)
+from scalar.web.tokens import (
     TOKEN_ACTIONS,
     TokenError,
     create_token,
@@ -439,9 +442,14 @@ class Administration:
                     error=error, error_type=error_type,
                 )
 
+            # An api.<name> actor is only ever its verified token: no account fallback, so a
+            # legacy web account with that name cannot borrow (or shadow) a token's rights.
+            api_actor = request.actor.startswith(TOKEN_ACTOR_PREFIX)
             token = await asyncio.to_thread(
-                token_for_actor, self.tokens_path, request.actor, self.users_path)
-            accounts = {} if token else await asyncio.to_thread(load_accounts, self.users_path)
+                token_for_actor, self.tokens_path, request.actor, request.token,
+                self.users_path) if api_actor else None
+            accounts = ({} if api_actor or request.token
+                        else await asyncio.to_thread(load_accounts, self.users_path))
             account = accounts.get(request.actor)
             permitted = (token is not None and token.role == "operator"
                          and request.action in TOKEN_ACTIONS) or (
@@ -913,7 +921,8 @@ class Administration:
         uses_nitro = device.nitro and (action != "device.poll" or device.config_source == "nitro")
         if uses_nitro:
             self._check_tls(device)
-        store = FileSnapshotStore(self.rt.cfg.paths.state_dir / "configs")
+        store = FileSnapshotStore(self.rt.cfg.paths.state_dir / "configs",
+                                  scrubber=self.rt.config_scrubber)
         async with self.rt.device_lock(name):
             if action == "logs.fetch":
                 async with self.rt.nitro_client(device) as client:

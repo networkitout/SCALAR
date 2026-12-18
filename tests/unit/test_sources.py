@@ -491,3 +491,24 @@ def test_latest_config_prefers_the_newer_drop_folder_file(tmp_path: Path) -> Non
     store.put("gw", "running", "#NS14.1 Build 73.37\n", {"file_modified": "2026-12-01T00:00:00"}, at)
     store.put("gw", "saved", "#NS14.1 Build 73.46\n", {"file_modified": "2026-12-17T00:00:00"}, at)
     assert latest_config(store, "gw") == "#NS14.1 Build 73.46\n"
+
+
+async def test_daemon_writes_vault_scrubbed_copies_for_the_web(tmp_path: Path) -> None:
+    from scalar.store.snapshots import FileSnapshotStore
+
+    cfg = config(tmp_path, {"name": "gw", "nsip": "192.0.2.10", "config_source": "dropfolder",
+                            "nitro": False})
+    svc, _sink, _admin = build(tmp_path, cfg)
+    # A snapshot recorded before scrubbing existed (or by another process) is backfilled.
+    FileSnapshotStore(cfg.paths.state_dir / "configs").put(
+        "gw", "saved", "#NS14.1 Build 1.1\nset ns param -comment ssh-password-in-config\n")
+    vault = svc.rt.provider.vault
+    vault.set("sc_ssh", Credential("sc_ssh", "ssh-password-in-config"), actor="t")
+    await svc.scrub_snapshots()
+    sha = svc.store.latest("gw", "saved").sha256  # type: ignore[union-attr]
+    scrubbed = svc.store.scrubbed(sha) or ""
+    assert "ssh-password-in-config" not in scrubbed and "set ns param" in scrubbed
+    # A secret added to the vault later is removed from copies already written.
+    vault.set("extra", Credential("extra", "Build 1.1"), actor="t")
+    await svc.scrub_snapshots()
+    assert "Build 1.1" not in (svc.store.scrubbed(sha) or "")

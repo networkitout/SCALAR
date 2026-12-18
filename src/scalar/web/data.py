@@ -14,7 +14,6 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from scalar.config import Config
 from scalar.detect.severity import Severity
-from scalar.parse.nsconf import redact_config
 from scalar.redact import registry
 from scalar.store.database import Database, events, findings, outbox
 from scalar.store.snapshots import FileSnapshotStore
@@ -250,13 +249,12 @@ class WebData:
         if index is not None:
             if not 0 <= index < len(history):
                 raise KeyError("snapshot not found")
-            text = store.content(history[index].sha256)
-            result["content"] = registry.scrub(redact_config(text))
+            result["content"] = _scrubbed(store, history[index].sha256)
             baseline = compare_index if compare_index is not None else index - 1
             if baseline >= 0:
                 if baseline >= len(history):
                     raise KeyError("comparison snapshot not found")
-                previous = registry.scrub(redact_config(store.content(history[baseline].sha256)))
+                previous = _scrubbed(store, history[baseline].sha256)
                 result["comparison"] = {"index": baseline, "at": history[baseline].at.isoformat()}
             else:
                 previous = ""
@@ -309,3 +307,17 @@ class WebData:
                     }
                 )
         return {"sinks": result, "digest_hour": self.cfg.notify.daily_digest_hour_utc}
+
+
+class SnapshotNotScrubbed(ValueError):
+    """The daemon has not yet written the vault-scrubbed copy of a snapshot."""
+
+
+def _scrubbed(store: FileSnapshotStore, sha256: str) -> str:
+    """The daemon's redacted, vault-scrubbed copy. This process never holds vault secrets,
+    so raw snapshot text is never served from here, even redacted."""
+    text = store.scrubbed(sha256)
+    if text is None:
+        raise SnapshotNotScrubbed("this snapshot has not been prepared by the daemon yet")
+    return registry.scrub(text)
+

@@ -378,7 +378,8 @@ class Service:
 
     def _configure(self) -> None:
         cfg = self.rt.cfg
-        self.store = FileSnapshotStore(cfg.paths.state_dir / "configs")
+        self.store = FileSnapshotStore(cfg.paths.state_dir / "configs",
+                                       scrubber=self.rt.config_scrubber)
         self.findings_log = FindingsLog(cfg.paths.state_dir / "findings.jsonl")
         self.rules = load_risk_rules()
         self.cve_data = load_cve_data()
@@ -1354,6 +1355,7 @@ class Service:
         last_retention: datetime | None = None
         while not self._stop.is_set():
             now = datetime.now(UTC)
+            await self.scrub_snapshots()
             if last_retention is None or last_retention.date() != now.date():
                 try:
                     await asyncio.to_thread(self.db.prune, self.cfg.retention.events_days,
@@ -1379,6 +1381,18 @@ class Service:
                 last_digest = now
             if not await self._sleep(600):
                 break
+
+    async def scrub_snapshots(self) -> None:
+        """Give every config snapshot its vault-scrubbed copy, the only form the web service
+        serves; all are rewritten after the vault changes (a new secret to remove)."""
+        try:
+            vault_state = await asyncio.to_thread(self.rt.provider.register_all)
+            written = await asyncio.to_thread(self.store.scrub_all, vault_state)
+        except (CredentialError, OSError, ValueError) as exc:
+            log.error("config snapshots not scrubbed for the web: %s", _error_text(exc))
+            return
+        if written:
+            log.info("wrote %d scrubbed config snapshot(s) for the web", written)
 
     def digest(self, now: datetime) -> Finding:
         since = now - timedelta(days=1)

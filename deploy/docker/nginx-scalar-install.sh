@@ -4,8 +4,9 @@
 # certificate. Run as root:
 #   sudo sh deploy/docker/nginx-scalar-install.sh HOSTNAME [EXISTING_SITE]
 # EXISTING_SITE (default: the first other file in /etc/nginx/sites-enabled with an
-# ssl_certificate) is only read. If `nginx -t` fails the new site is removed again, so the
-# existing sites keep running unchanged.
+# ssl_certificate) is only read. If `nginx -t` fails, the SCALAR site and its enabled link are
+# put back as they were before this run (a rerun keeps a working site), so the existing sites
+# keep running unchanged.
 set -eu
 name="${1:?usage: $0 HOSTNAME [EXISTING_SITE]}"
 here=$(cd "$(dirname "$0")" && pwd)
@@ -26,14 +27,29 @@ sed -e "s/scalar\.example\.internal/$name/g" \
     -e "s#/etc/nginx/ssl/scalar\.key#$key#" \
     "$here/nginx-scalar.conf" > "$site.tmp"
 chmod 0644 "$site.tmp"
+
+# Remember the current SCALAR site and link (a rerun) so a failed test restores them.
+backup=""
+if [ -e "$site" ]; then
+    backup="$site.bak.$$"
+    cp -p "$site" "$backup"
+fi
+old_target=""
+if [ -L "$link" ]; then old_target=$(readlink "$link"); fi
 mv "$site.tmp" "$site"
 ln -sfn "$site" "$link"
 
 if nginx -t; then
+    [ -z "$backup" ] || rm -f "$backup"
     systemctl reload nginx
     echo "SCALAR dashboard: https://$name:8443/ (certificate from $src)"
 else
-    rm -f "$link"
-    echo "nginx -t failed; removed $link, existing sites unchanged" >&2
+    if [ -n "$backup" ]; then
+        mv "$backup" "$site"
+    else
+        rm -f "$site"
+    fi
+    if [ -n "$old_target" ]; then ln -sfn "$old_target" "$link"; else rm -f "$link"; fi
+    echo "nginx -t failed; restored the previous SCALAR site, existing sites unchanged" >&2
     exit 1
 fi

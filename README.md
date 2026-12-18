@@ -670,8 +670,13 @@ curl -sH "Authorization: Bearer $SCALAR_TOKEN" \
 | `/api/v1/hunts`, `/hunts/{id}` *(operator)* | IOC hunt runs and their results |
 
 ns.conf text is always redacted (passwords, keys and every vault secret are replaced), as in
-the dashboard. Raw-log routes go through the monitoring daemon, which records each request in
-its audit log as `api.<token name>`. After 20 invalid tokens in five minutes, requests from
+the dashboard. The web service never holds vault secrets, so the daemon writes a redacted,
+vault-scrubbed copy of each snapshot (and rewrites them all when the vault changes); the
+dashboard and API serve only those copies, and answer `503` for a snapshot the daemon has not
+prepared yet. API tokens work only under `/api/v1`, never on the dashboard's own routes.
+Raw-log routes go through the monitoring daemon, which authorizes the token the web service
+verified (by its ID, not its name) and records each request in its audit log as
+`api.<token name>`. After 20 invalid tokens in five minutes, requests from
 that address get `429` for five minutes. `api.` is reserved, so new dashboard user names
 cannot start with it. Token creation and revocation also appear in the audit log, with the
 token name only.

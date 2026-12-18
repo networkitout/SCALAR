@@ -12,7 +12,8 @@ from sqlalchemy import create_engine
 from scalar.config import Config
 from scalar.detect.findings import Finding
 from scalar.detect.severity import Severity
-from scalar.redact import registry
+from scalar.parse.nsconf import redact_config
+from scalar.redact import SecretRegistry
 from scalar.store.database import Database
 from scalar.store.snapshots import FileSnapshotStore
 from scalar.web.app import create_app
@@ -25,10 +26,13 @@ PASSWORD = "a-long-test-only-password"
 class Control:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
+        self.tokens: list[str | None] = []
 
     async def call(self, actor: str, action: str,
-                   parameters: dict[str, Any] | None = None) -> dict[str, Any]:
+                   parameters: dict[str, Any] | None = None, *,
+                   token: str | None = None) -> dict[str, Any]:
         self.calls.append((actor, action, parameters or {}))
+        self.tokens.append(token)
         if action == "logs.read":
             return {"device": "gateway", "source": "nslog", "text": "line one\nline two\n"}
         return {"action": action, "items": []}
@@ -99,8 +103,12 @@ def test_token_reads_telemetry_and_findings(api) -> None:  # type: ignore[no-unt
 
 def test_nsconf_is_always_redacted(api) -> None:  # type: ignore[no-untyped-def]
     client, cfg, _database, _control, headers = api
-    registry.register("registered-vault-secret")
-    store = FileSnapshotStore(cfg.paths.state_dir / "configs")
+    # The daemon writes each snapshot with its scrubbed copy (it holds the vault); the web
+    # process has no vault secrets registered and serves only those copies.
+    daemon_registry = SecretRegistry()
+    daemon_registry.register("registered-vault-secret")
+    store = FileSnapshotStore(cfg.paths.state_dir / "configs",
+                              scrubber=lambda text: daemon_registry.scrub(redact_config(text)))
     store.put("gateway", "running", "set ns hostName first\n")
     store.put("gateway", "running", "set ns hostName second\n"
               "add system user admin super-secret-password\n"
@@ -122,6 +130,11 @@ def test_nsconf_is_always_redacted(api) -> None:  # type: ignore[no-untyped-def]
     assert client.get("/api/v1/devices/gateway/config/9", headers=viewer).status_code == 404
     assert client.get("/api/v1/devices/gateway/config/latest?kind=saved",
                       headers=viewer).status_code == 404
+    # A snapshot without its scrubbed copy is never served, not even redacted here.
+    FileSnapshotStore(cfg.paths.state_dir / "configs").put(
+        "gateway", "running", "set ns hostName third\nset ns param -comment registered-vault-secret\n")
+    pending = client.get("/api/v1/devices/gateway/config/latest", headers=viewer)
+    assert pending.status_code == 503 and "registered-vault-secret" not in pending.text
 
 
 def test_logs_need_operator_role_and_go_through_the_audited_daemon(api) -> None:  # type: ignore[no-untyped-def]
@@ -287,3 +300,18 @@ def test_creating_a_personal_token_requires_recent_sign_in(api, monkeypatch: pyt
                            headers=csrf)
     assert response.status_code == 428
     assert [call[1] for call in control.calls] == ["account.tokens"]
+
+
+@pytest.mark.parametrize("path", ["/api/settings", "/api/overview", "/api/health", "/api/session",
+                                  "/api/devices", "/api/configurations/gateway"])
+def test_dashboard_routes_do_not_accept_api_tokens(api, path: str) -> None:  # type: ignore[no-untyped-def]
+    client, _cfg, _database, _control, headers = api
+    for role in ("viewer", "operator"):
+        assert client.get(path, headers=headers[role]).status_code == 401
+
+
+def test_daemon_calls_carry_the_verified_token_id(api) -> None:  # type: ignore[no-untyped-def]
+    client, _cfg, _database, control, headers = api
+    assert client.get("/api/v1/devices/gateway/logs", headers=headers["operator"]).status_code == 200
+    actor, _action, _parameters = control.calls[-1]
+    assert actor == "api.soar" and control.tokens[-1] is not None

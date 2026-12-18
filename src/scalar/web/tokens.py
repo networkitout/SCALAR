@@ -42,6 +42,7 @@ ACTOR_PREFIX = "api."
 MAX_DAYS = 365
 MAX_TOKENS = 256
 MAX_PERSONAL = 10
+THROTTLE_AFTER = 20  # failed attempts from one address within five minutes
 # The only daemon actions an operator token may request (all read stored logs). The daemon
 # enforces this itself; the web service is not trusted to.
 TOKEN_ACTIONS = frozenset(
@@ -112,8 +113,12 @@ def load_tokens(path: Path) -> dict[str, ApiToken]:
         return {}
     if path.stat().st_size > 1048576:
         raise TokenError("API token file exceeds its size limit")
-    document = json.loads(path.read_bytes())
-    if document.get("version") != 1 or not isinstance(document.get("tokens"), dict):
+    try:
+        document = json.loads(path.read_bytes())
+    except ValueError:
+        raise TokenError("invalid API token file") from None
+    if (not isinstance(document, dict) or document.get("version") != 1
+            or not isinstance(document.get("tokens"), dict)):
         raise TokenError("invalid API token file")
     tokens = {}
     for identity, value in document["tokens"].items():
@@ -157,15 +162,16 @@ def list_tokens(path: Path, *, owner: str | None = None) -> list[dict[str, Any]]
     return sorted(items, key=lambda item: item["created_at"], reverse=True)
 
 
-def token_for_actor(path: Path, actor: str, users: Path) -> ApiToken | None:
-    """The usable token an ``api.<name>`` actor stands for, if any."""
-    if not actor.startswith(ACTOR_PREFIX):
+def token_for_actor(path: Path, actor: str, identity: str | None,
+                    users: Path) -> ApiToken | None:
+    """The usable token with ID ``identity`` (verified by the web service), if it still
+    exists, is not expired, and is the token ``actor`` names. A revoked token, or one
+    replaced under the same name, gives None: never another token's permissions."""
+    if not actor.startswith(ACTOR_PREFIX) or not identity:
         return None
-    name = actor[len(ACTOR_PREFIX):]
     try:
-        tokens = load_tokens(path)
-        token = next((token for token in tokens.values() if token.name == name), None)
-        if token is None:
+        token = load_tokens(path).get(identity)
+        if token is None or token.actor != actor:
             return None
         return token.effective(load_accounts(users) if token.kind == "personal" else {})
     except (OSError, ValueError):
@@ -284,10 +290,11 @@ class TokenStore:
         now = time.monotonic()
         with self._lock:
             failures = [stamp for stamp in self._failures.get(remote, []) if now - stamp < 300]
-            self._failures[remote] = [*failures, now]
+            # Only the most recent THROTTLE_AFTER failures decide the throttle: keep no more.
+            self._failures[remote] = [*failures, now][-THROTTLE_AFTER:]
             self._failures.move_to_end(remote)
             while len(self._failures) > 4096:
                 self._failures.popitem(last=False)
-        if len(failures) >= 20:
+        if len(failures) >= THROTTLE_AFTER:
             raise TokenThrottled("too many invalid API tokens; try again in five minutes")
         raise TokenError("invalid or expired API token")
