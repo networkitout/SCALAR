@@ -148,3 +148,42 @@ def test_probe_without_times_hashes_stable_lines() -> None:
 
 def test_clean_output() -> None:
     assert clean_output("\r\n#NS14.1 Build 1.1\r\nset a b\r\n Done\r\n") == "#NS14.1 Build 1.1\nset a b\n"
+
+
+async def test_partial_config_output_is_refused_without_echoing_it(fake: FakeSsh) -> None:
+    fake.running = '#NS14.1 Build 73.37\nset ns hostName gw\nadd authentication ldapAction ad -ldapBindDnPassword "secr'
+    fake.saved = "Connection to the configuration database lost\n"
+    async with client(fake) as c:
+        with pytest.raises(SshError, match="line 3 cannot be parsed") as running:
+            await c.running_config()
+        assert "secr" not in str(running.value)
+        with pytest.raises(SshError, match=r"does not look like an ns\.conf"):
+            await c.saved_config()
+
+
+async def test_a_channel_that_never_opens_times_out(fake: FakeSsh) -> None:
+    import asyncio
+
+    class Stuck:
+        async def __aenter__(self) -> None:
+            await asyncio.sleep(3600)
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+    class Connection:
+        def create_process(self, *args: object, **kwargs: object) -> Stuck:
+            return Stuck()
+
+        def close(self) -> None:
+            pass
+
+        async def wait_closed(self) -> None:
+            return None
+
+    c = SshClient(SshTarget("ns-gw-01", "127.0.0.1", fake.hostkey_line, fake.port, timeout=0.05),
+                  lambda: Credential("sc_ssh", "ssh-password"))
+    c._conn = Connection()  # type: ignore[assignment]
+    with pytest.raises(SshError, match="timed out"):
+        await asyncio.wait_for(c.running_config(), timeout=5)
+    assert c._conn is None  # the wedged connection is dropped

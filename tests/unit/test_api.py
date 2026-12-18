@@ -108,7 +108,8 @@ def test_nsconf_is_always_redacted(api) -> None:  # type: ignore[no-untyped-def]
     daemon_registry = SecretRegistry()
     daemon_registry.register("registered-vault-secret")
     store = FileSnapshotStore(cfg.paths.state_dir / "configs",
-                              scrubber=lambda text: daemon_registry.scrub(redact_config(text)))
+                              scrubber=lambda text: (daemon_registry.scrub(redact_config(text)),
+                                                     "test-vault"))
     store.put("gateway", "running", "set ns hostName first\n")
     store.put("gateway", "running", "set ns hostName second\n"
               "add system user admin super-secret-password\n"

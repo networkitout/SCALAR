@@ -133,6 +133,8 @@ def test_nitro_off_needs_no_nitro_credential_or_pin(tmp_path: Path) -> None:
 @pytest.mark.parametrize(("device", "message"), [
     ({"config_source": "ssh"}, "requires a pinned ssh_hostkey"),
     ({"config_source": "ssh", "ssh_hostkey": "SHA256:abc"}, "requires a pinned ssh_hostkey"),
+    # Looks like Base64, but is not an ed25519 key (a damaged paste).
+    ({"config_source": "ssh", "ssh_hostkey": "ssh-ed25519 " + "A" * 68}, "not a valid public key"),
     ({"config_source": "nitro", "nitro": False}, "requires nitro: true"),
     ({"config_source": "dropfolder", "dropfolder": {"path": "relative/dir"}}, "absolute"),
     ({"config_source": "dropfolder", "dropfolder": {"path": "/srv/../etc"}}, "absolute"),
@@ -512,3 +514,128 @@ async def test_daemon_writes_vault_scrubbed_copies_for_the_web(tmp_path: Path) -
     vault.set("extra", Credential("extra", "Build 1.1"), actor="t")
     await svc.scrub_snapshots()
     assert "Build 1.1" not in (svc.store.scrubbed(sha) or "")
+
+
+def test_late_older_drop_folder_file_does_not_hide_a_newer_one(tmp_path: Path) -> None:
+    from scalar.collect.sources import latest_config
+    from scalar.store.snapshots import FileSnapshotStore
+
+    store = FileSnapshotStore(tmp_path / "configs")
+    at = datetime(2026, 12, 18, tzinfo=UTC)
+    store.put("gw", "running", "#NS14.1 Build 73.46\n", {"file_modified": "2026-12-17T00:00:00"}, at)
+    # A saved backup from before the upgrade arrives an hour later.
+    store.put("gw", "saved", "#NS14.1 Build 73.37\n", {"file_modified": "2026-12-01T00:00:00"},
+              at + timedelta(hours=1))
+    assert latest_config(store, "gw") == "#NS14.1 Build 73.46\n"
+
+
+async def test_ssh_feature_gates_come_from_the_running_config(tmp_path: Path, ssh: FakeSsh) -> None:
+    from scalar.collect.features import features_from_config
+    from scalar.collect.sources import firmware
+
+    svc, _sink, _admin = build(tmp_path, config(tmp_path, ssh_device(ssh)))
+    d = svc.cfg.devices[0]
+    found = await firmware(svc.rt, svc.store, d)
+    assert found.complete is False  # no running config yet: gates unknown
+    at = datetime(2026, 12, 18, tzinfo=UTC)
+    svc.store.put(d.name, "running", BASE, at=at)
+    # A newer saved config without the gateway vserver that is still running.
+    svc.store.put(d.name, "saved", "#NS13.1 Build 58.21\nset ns hostName ns-gw-01\n",
+                  at=at + timedelta(hours=1))
+    found = await firmware(svc.rt, svc.store, d)
+    assert found.complete and found.features == features_from_config(BASE)
+    assert found.features.gateway_or_aaa is True
+
+
+async def test_exposure_reuses_the_pollers_ssh_connection(tmp_path: Path, ssh: FakeSsh) -> None:
+    from scalar.collect.sources import firmware
+
+    svc, _sink, _admin = build(tmp_path, config(tmp_path, ssh_device(ssh)))
+    d = svc.cfg.devices[0]
+    registered: list[bool] = []
+    stop_after(svc, 2, lambda _n: registered.append(d.name in svc.rt.live_ssh))
+    await svc.config_loop(d)
+    # registered while polling (the first sleep is the start-up jitter), removed at the end
+    assert registered[1:] == [True, True] and d.name not in svc.rt.live_ssh
+    live = svc.rt.ssh_client(d)
+    svc.rt.live_ssh[d.name] = live
+    try:
+        await live.running_config()
+        logins = ssh.logins
+        await firmware(svc.rt, svc.store, d)
+        assert ssh.logins == logins and "show ns version" in ssh.commands
+    finally:
+        await live.aclose()
+
+
+def _scrubber(state: dict[str, Any]):  # type: ignore[no-untyped-def]
+    def scrub(text: str) -> tuple[str, str]:
+        if state.get("fail"):
+            raise RuntimeError("vault entry cannot be decrypted")
+        for secret in state["secrets"]:
+            text = text.replace(secret, "[redacted]")
+        return text, state["vault"]
+    return scrub
+
+
+def test_scrubbed_copies_made_before_a_vault_change_are_withheld(tmp_path: Path) -> None:
+    from scalar.store.snapshots import FileSnapshotStore
+
+    state: dict[str, Any] = {"vault": "v1", "secrets": []}
+    store = FileSnapshotStore(tmp_path / "configs", scrubber=_scrubber(state))
+    snap, _ = store.put("gw", "running", "set ns param -comment new-secret\n")
+    assert "new-secret" in (store.scrubbed(snap.sha256) or "")
+    # A credential holding that value is added: the old copy is never served again.
+    state.update(vault="v2", secrets=["new-secret"])
+    store._publish("v2")
+    assert store.scrubbed(snap.sha256) is None
+    assert store.scrub_all("v2") == 1
+    assert store.scrubbed(snap.sha256) == "set ns param -comment [redacted]\n"
+    assert len(list((tmp_path / "configs" / "scrubbed").glob("*/*.zst"))) == 1
+
+
+def test_scrubbing_failure_does_not_stop_recording(tmp_path: Path) -> None:
+    from scalar.store.snapshots import FileSnapshotStore
+
+    state: dict[str, Any] = {"vault": "v1", "secrets": [], "fail": True}
+    store = FileSnapshotStore(tmp_path / "configs", scrubber=_scrubber(state))
+    snap, changed = store.put("gw", "running", "set ns hostName gw\n")
+    assert changed and store.latest("gw", "running") == snap
+    assert store.scrubbed(snap.sha256) is None
+    state["fail"] = False
+    assert store.scrub_all("v1") == 1 and store.scrubbed(snap.sha256) == "set ns hostName gw\n"
+
+
+def test_bad_history_entries_are_skipped_by_the_backfill(tmp_path: Path) -> None:
+    from scalar.store.snapshots import FileSnapshotStore
+
+    state: dict[str, Any] = {"vault": "v1", "secrets": []}
+    raw = FileSnapshotStore(tmp_path / "configs")
+    good, _ = raw.put("gw", "running", "set ns hostName gw\n")
+    corrupt, _ = raw.put("gw", "saved", "set ns hostName saved\n")
+    raw._blob(corrupt.sha256).write_bytes(b"not zstd")
+    with (tmp_path / "configs" / "index" / "gw.running.jsonl").open("a") as index:
+        index.write('{"at": "2026-12-18T00:00:00+00:00"}\nnot json\n')
+    store = FileSnapshotStore(tmp_path / "configs", scrubber=_scrubber(state))
+    assert store.scrub_all("v1") == 1
+    assert store.scrubbed(good.sha256) == "set ns hostName gw\n"
+    assert store.scrubbed(corrupt.sha256) is None
+
+
+async def test_vault_change_switches_the_web_to_new_copies_quickly(tmp_path: Path) -> None:
+    cfg = config(tmp_path, {"name": "gw", "nsip": "192.0.2.10", "config_source": "dropfolder",
+                            "nitro": False})
+    svc, _sink, _admin = build(tmp_path, cfg)
+    snap, _ = svc.store.put("gw", "saved", "#NS14.1 Build 1.1\nset ns param -comment rotated-value\n")
+    assert "rotated-value" in (svc.store.scrubbed(snap.sha256) or "")
+    await svc.scrub_snapshots()
+    svc.rt.provider.vault.set("extra", Credential("extra", "rotated-value"), actor="t")
+    # A capture recorded right after the change publishes the new vault state for its copy.
+    newer, _ = svc.store.put("gw", "saved", "#NS14.1 Build 1.2\n")
+    assert svc.store.vault_state() == svc.rt.provider.state()
+    assert svc.store.scrubbed(snap.sha256) is None  # withheld, never served stale
+    stop_after(svc, 1)
+    await svc.vault_watch_loop()
+    rewritten = svc.store.scrubbed(snap.sha256)
+    assert rewritten is not None and "set ns param" in rewritten and "rotated-value" not in rewritten
+    assert (svc.store.scrubbed(newer.sha256) or "").startswith("#NS14.1 Build 1.2")

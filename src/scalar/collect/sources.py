@@ -66,10 +66,13 @@ def latest_config(store: SnapshotStore, device: str) -> str | None:
                  if (snapshot := store.latest(device, kind)) is not None]
     if not snapshots:
         return None
-    # Drop-folder files ingested in one pass share an ingest time; their file times decide,
-    # and running wins only a true tie.
-    newest = max(snapshots, key=lambda snapshot: (
-        snapshot.at, str(snapshot.meta.get("file_modified", "")), snapshot.kind == "running"))
+    if all(snapshot.meta.get("file_modified") for snapshot in snapshots):
+        # Both from drop-folder files: when the file was written decides, not when it was
+        # ingested, so a delayed older backup cannot hide a newer one.
+        newest = max(snapshots, key=lambda snapshot: (
+            str(snapshot.meta["file_modified"]), snapshot.at, snapshot.kind == "running"))
+    else:
+        newest = max(snapshots, key=lambda snapshot: (snapshot.at, snapshot.kind == "running"))
     return store.content(newest.sha256)
 
 
@@ -91,13 +94,17 @@ async def firmware(rt: Runtime, store: SnapshotStore, d: Device) -> Firmware:
             raw = await client.version_string()
             return Firmware(parse_version(raw, d.firmware_variant), raw,
                             await detect_features(client), "nitro", "nitro")
-    text = latest_config(store, d.name)
     if d.config_source is ConfigSource.SSH:
-        async with rt.ssh_client(d) as ssh:
+        async with rt.ssh_session(d) as ssh:  # the poller's connection when it has one
             raw = await ssh.version_string()
+        # Feature gates describe what runs now: the running config only. A newer saved file
+        # can lack a feature that is still active. Without one the gates stay unknown.
+        running = store.latest(d.name, "running")
+        text = store.content(running.sha256) if running is not None else None
         features = features_from_config(text) if text else DeviceFeatures()
         return Firmware(parse_version(raw, d.firmware_variant), raw, features, "ssh", "config",
                         complete=text is not None)
+    text = latest_config(store, d.name)
     if text is None:
         raise NotCollectedYet(f"{d.name}: no configuration has been collected from the drop folder "
                          "yet, so the firmware build is unknown")

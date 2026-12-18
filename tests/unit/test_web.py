@@ -925,5 +925,6 @@ def daemon_store(cfg: Config) -> FileSnapshotStore:
     from scalar.redact import registry
 
     return FileSnapshotStore(cfg.paths.state_dir / "configs",
-                             scrubber=lambda text: registry.scrub(redact_config(text)))
+                             scrubber=lambda text: (registry.scrub(redact_config(text)),
+                                                     "test-vault"))
 

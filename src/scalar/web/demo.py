@@ -128,7 +128,8 @@ def preview_app() -> FastAPI:
             delivery, "Connection to SMTP relay timed out" if delivery.sink == "smtp" else None, now
         )
     snapshots = FileSnapshotStore(root / "configs",
-                                  scrubber=lambda text: registry.scrub(redact_config(text)))
+                                  scrubber=lambda text: (registry.scrub(redact_config(text)),
+                                                         "preview"))
     for name in names:
         config = f"set ns hostName {name}\nadd lb vserver storefront HTTP 192.0.2.80 80\n"
         snapshots.put(name, "running", config, at=now - timedelta(days=2))

@@ -52,6 +52,22 @@ reach any `POST` route. See "Programmatic API" in the README.
   `http2 on;`), and `nginx-scalar-install.sh` restores the previous SCALAR site if `nginx -t`
   fails on a rerun.
 
+**Second review round.**
+- Scrubbed ns.conf copies carry the vault state they were made with; after a credential is
+  added or rotated, older copies are withheld (`503`) within 15 seconds until rewritten. A
+  scrubbing failure no longer blocks recording a capture, and a damaged history entry is
+  skipped by the backfill instead of stopping the daemon.
+- SSH: one deadline covers opening the channel as well as reading the output; a cut-off or
+  unparseable config is refused before it is stored; the exposure check and the dashboard's
+  poll and probe reuse the poller's connection (one SSH session per device; credential tests
+  still log in afresh), and feature gates come from the running config.
+  A damaged `ssh_hostkey` is rejected when the settings are saved.
+- Drop folder: non-UTF-8 files are refused; the first file from a new folder is a quiet
+  baseline, recorded in one step with the files it keeps as history; unreadable files no
+  longer block newer ones; a delayed older backup cannot hide a newer firmware build; and a
+  firmware-only change is seen against snapshots recorded by earlier releases.
+- `nginx-scalar-install.sh` picks the first enabled site whose certificate covers the host name.
+
 **Clean configuration on install.** `deploy/config.example.yaml` and
 `deploy/docker/config.docker.yaml` no longer ship placeholder appliances, an HA pair or
 notification destinations (SCALAR tried to deliver to the placeholders). Add your own in the

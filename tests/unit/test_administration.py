@@ -414,7 +414,7 @@ async def test_platform_and_personal_token_management(admin, tmp_path: Path) -> 
     assert "digest" not in json.dumps(listing) and created["token"] not in json.dumps(listing)
     audit = (tmp_path / "administration.jsonl").read_text()
     for value in (created["token"], mine["token"], viewer["token"]):
-        assert value not in audit and value.split("_")[2] not in (tmp_path / "api-tokens.json").read_text()
+        assert value not in audit and value.split("_", 2)[2] not in (tmp_path / "api-tokens.json").read_text()
     own = await call(handler, "account.tokens", actor="operator")
     assert [item["name"] for item in own["items"]] == ["ops-laptop"]
     # Only administrators manage other tokens; accounts revoke only their own personal ones.

@@ -316,3 +316,87 @@ async def test_firmware_only_upgrade_is_stored_without_a_change_finding(tmp_path
 
 def test_ipv6_lb_vserver_address_is_a_feature_gate() -> None:
     assert features_from_config(BASE + "add lb vserver v6 HTTP 2001:db8::5 80\n").ipv6_lb is True
+
+
+async def test_non_utf8_file_is_refused_before_ingest(tmp_path: Path, folder: Path) -> None:
+    drop(folder, "ns.conf", BASE.encode() + b'set ns param -comment "caf\xe9 secret"\n')
+    c, sink = collector(tmp_path, folder), Sink()
+    assert await c.collect(sink, NOW) == 0
+    reason = c.status["rejected"][0]["reason"]
+    assert "not UTF-8: line 5" in reason and "secret" not in reason
+    assert c.poller.store.get_state("ns-gw-01").get("inflight") is None
+
+
+async def test_switching_to_a_drop_folder_baselines_quietly(tmp_path: Path, folder: Path) -> None:
+    c, sink = collector(tmp_path, folder), Sink()
+    # Snapshots from the device's previous source (say NITRO).
+    c.poller.store.put("ns-gw-01", "saved", BASE, {"norm": "earlier-source"})
+    drop(folder, "ns.conf", BASE + "add system user evil 0123456789abcdef0123 -encrypted\n")
+    assert await c.collect(sink, NOW) == 1
+    assert sink.findings == []
+    assert len(c.poller.store.history("ns-gw-01", "saved")) == 2
+
+
+async def test_restart_during_a_baseline_keeps_the_history_decision(tmp_path: Path, folder: Path) -> None:
+    for number in range(3):
+        drop(folder, f"ns.conf.{number}", BASE + f"set ns hostName gw{number}\n", age=3600 - number * 60)
+    c, sink = collector(tmp_path, folder), Sink()
+    poller = c.poller
+    real_complete = poller._complete
+
+    async def crash(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise RuntimeError("power cut")
+
+    poller._complete = crash  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        await c.collect(sink, NOW)
+    state = poller.store.get_state("ns-gw-01")
+    assert state["inflight"]["baseline"]["skip"] and "baselined_kinds" not in state
+    poller._complete = real_complete  # type: ignore[method-assign]
+    restarted = DropFolderCollector("ns-gw-01", c.folder, poller, c.stale_after, started_at=NOW)
+    assert await restarted.collect(sink, NOW) == 0
+    assert sink.findings == []
+    assert poller.baselined_kinds(str(folder)) == {"saved"}
+    assert [snapshot.meta["file_name"] for snapshot in poller.store.history("ns-gw-01", "saved")] \
+        == ["ns.conf.2"]
+    later = NOW + timedelta(hours=1)
+    drop(folder, "ns.conf.3", BASE + "add system user evil 0123456789abcdef0123 -encrypted\n", now=later)
+    assert await restarted.collect(sink, later) == 1
+    assert "management-user-added" in {finding.rule_id for finding in sink.findings}
+
+
+async def test_unreadable_files_cannot_block_newer_backups(tmp_path: Path, folder: Path) -> None:
+    drop(folder, "ns.conf", BASE)
+    c, sink = collector(tmp_path, folder), Sink()
+    c.batch = 2
+    await c.collect(sink, NOW)
+    later = NOW + timedelta(hours=1)
+    for number in range(5):  # older, and unreadable by the service
+        drop(folder, f"locked.{number}.conf", BASE + f"set ns hostName locked{number}\n",
+             now=later, age=3000 - number)
+    real_read = c.folder.read
+
+    def read(item):  # type: ignore[no-untyped-def]
+        if item.name.startswith("locked"):
+            raise PermissionError(13, "Permission denied")
+        return real_read(item)
+
+    c.folder.read = read  # type: ignore[method-assign]
+    await c.collect(sink, later)
+    drop(folder, "ns.conf.new", BASE + "add system user evil 0123456789abcdef0123 -encrypted\n",
+         now=later, age=120)
+    assert await c.collect(sink, later) == 1
+    assert "management-user-added" in {finding.rule_id for finding in sink.findings}
+
+
+async def test_firmware_upgrade_is_seen_against_a_snapshot_without_header_metadata(tmp_path: Path, folder: Path) -> None:
+    from scalar.collect.config_poller import _norm
+
+    c = collector(tmp_path, folder)
+    # Recorded by an earlier SCALAR release: no "header" in its metadata.
+    norm = _norm(BASE)[1]
+    c.poller.store.put("ns-gw-01", "saved", BASE, {"norm": norm})
+    upgraded = BASE.replace("Build 73.37", "Build 73.46")
+    await c.poller.ingest("saved", upgraded, {"file": "k1", "file_modified": NOW.isoformat()}, NOW)
+    from scalar.collect.sources import latest_config
+    assert str(version_from_config(latest_config(c.poller.store, "ns-gw-01") or "")) == "14.1 73.46"

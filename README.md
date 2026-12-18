@@ -181,17 +181,20 @@ this folder: it never moves, renames or deletes files, and remembers what it has
 - **What it does with them:** each new file is diffed against the previous file of the same
   kind, risk-scored and checked by the forensic rules, like a NITRO poll. It lands in the same
   snapshot history, so the Configurations page and `/api/v1/devices/<name>/config` show it.
-  Files are processed oldest first. The first time a folder (or a kind of file) is read, only
-  its newest running and saved files become the baseline; older ones are marked seen and not
-  alerted on. There is no running-vs-saved drift or ns.conf tamper check, because files from separate jobs
+  Files are processed oldest first, up to 20 per pass; a file that could not be read is
+  retried a few times per pass without holding up newer files. The first time a folder (or a
+  kind of file) is read, only its newest running and saved files become the baseline, quietly,
+  even if the device was collected from another source before; older ones are kept as history
+  and not alerted on. There is no running-vs-saved drift or ns.conf tamper check, because files from separate jobs
   aren't one capture and carry no appliance save state. Changes from files are not attributed
   to ns.log commands either: a file can arrive hours after the change. A renamed file (local
   rotation) keeps its identity and is not ingested again.
 - **Untrusted input:** a file is read only once it hasn't changed for `settle_seconds`, up to
   `max_bytes`, and only if it is a regular file (not a symlink, not hard-linked), without
   set-id bits, not world-writable, and group-writable only by group `scalar`. The folder must
-  not be a symlink or world-writable. The content must be text that looks like ns.conf;
-  archives such as Console `.tgz` backups are refused, never unpacked. Refused files are listed
+  not be a symlink or world-writable. The content must be UTF-8 text that looks like ns.conf
+  and in which every line parses (a cut-off copy is refused by line number, without echoing
+  it); archives such as Console `.tgz` backups are refused, never unpacked. Refused files are listed
   on the Health page and in `status.json`.
 - **Staleness:** if no new file arrives within `stale_after_hours` (default 26),
   `dropfolder-stale` is raised once and the device shows as degraded.
@@ -560,7 +563,9 @@ With nginx, [deploy/docker/nginx-scalar.conf](deploy/docker/nginx-scalar.conf) i
 site. It listens on its own port, 8443, so it doesn't interfere with other sites on the
 host, and `public_url` then carries that port (`https://scalar.example.internal:8443`). If
 the host already serves another site with a certificate for the same host name, the install
-script reuses that certificate. It removes the new site again if `nginx -t` fails:
+script reuses that certificate: it picks the first enabled site whose certificate covers the
+host name (or the site you pass as a second argument). It removes the new site again if
+`nginx -t` fails:
 
 ```bash
 sudo sh deploy/docker/nginx-scalar-install.sh scalar.example.internal
@@ -671,9 +676,11 @@ curl -sH "Authorization: Bearer $SCALAR_TOKEN" \
 
 ns.conf text is always redacted (passwords, keys and every vault secret are replaced), as in
 the dashboard. The web service never holds vault secrets, so the daemon writes a redacted,
-vault-scrubbed copy of each snapshot (and rewrites them all when the vault changes); the
-dashboard and API serve only those copies, and answer `503` for a snapshot the daemon has not
-prepared yet. API tokens work only under `/api/v1`, never on the dashboard's own routes.
+vault-scrubbed copy of each snapshot, labelled with the vault state it was scrubbed with. The
+dashboard and API serve only copies made with the vault as it is now, and answer `503` for a
+snapshot the daemon has not prepared yet. When a credential is added or changed, the daemon
+notices within 15 seconds: from then on older copies are withheld (`503`) until it has
+rewritten them. API tokens work only under `/api/v1`, never on the dashboard's own routes.
 Raw-log routes go through the monitoring daemon, which authorizes the token the web service
 verified (by its ID, not its name) and records each request in its audit log as
 `api.<token name>`. After 20 invalid tokens in five minutes, requests from

@@ -79,6 +79,8 @@ from scalar.transport.tls import PinMismatch
 log = logging.getLogger("scalar.daemon")
 UNREACHABLE_AFTER = 5  # consecutive failed polls before a health finding
 EXPOSURE_RETRY = 600  # seconds: re-assess a device still waiting for its first config
+# seconds: how soon a vault change stops the web serving config copies scrubbed without it
+VAULT_WATCH = 15
 AUDIT_FRESH_FOR = timedelta(minutes=2)  # older audit lines cannot attribute a config change
 SINK_FAILING_AFTER = timedelta(minutes=15)  # undelivered this long: the sink is failing
 SINK_CONCURRENCY = 2  # deliveries in flight per sink, so one sink cannot hold the others back
@@ -413,6 +415,7 @@ class Service:
         self.sink_health = {sink.name: SinkHealth() for sink in self.router.sinks}
         self._sink_backlog_read = False  # failures before this (re)start: see check_sinks
         self.exposure_posture: dict[str, dict[str, object]] = {}
+        self._scrubbed_for: str | None = None  # vault state of the last complete scrub pass
 
     def _coverage_finding(self, action: str, changes: list[str]) -> Finding:
         actor = _ACTOR.get()
@@ -1078,6 +1081,7 @@ class Service:
                 try:
                     async with self.rt.device_lock(d.name):
                         if self.paused:
+                            self.rt.live_ssh.pop(d.name, None)
                             await _close_quietly(client)
                             client = None
                         else:
@@ -1085,6 +1089,8 @@ class Service:
                             self.health[d.name].last_attempt = datetime.now(UTC)
                             if client is None:
                                 client = config_reader(self.rt, d)
+                                if isinstance(client, SshClient):
+                                    self.rt.live_ssh[d.name] = client
                             for f in await poller.tick(client):
                                 await self.emit(f)
                             await asyncio.to_thread(poller.acknowledge)
@@ -1094,12 +1100,16 @@ class Service:
                     # pending and re-emits them on the next tick.
                     self._database_failed(exc)
                 except Exception as exc:  # noqa: BLE001 - classified below; loop must survive
+                    # Unpublish before closing: this runs outside the device lock, and another
+                    # check must not pick up (and reconnect) a client that nobody owns.
+                    self.rt.live_ssh.pop(d.name, None)
                     await _close_quietly(client)
                     client = None
                     await self._handle_poll_error(d, exc)
                 if not await self._sleep(interval):
                     break
         finally:
+            self.rt.live_ssh.pop(d.name, None)
             await _close_quietly(client)
 
     async def dropfolder_loop(self, d: Device) -> None:
@@ -1382,6 +1392,20 @@ class Service:
             if not await self._sleep(600):
                 break
 
+    async def vault_watch_loop(self) -> None:
+        """When the vault changes (a credential added or rotated), switch the web to copies
+        scrubbed with it at once: older copies are withheld (503) until rewritten."""
+        while await self._sleep(VAULT_WATCH):
+            try:
+                current = await asyncio.to_thread(self.rt.provider.state)
+            except OSError:
+                continue  # no vault yet; scrub_snapshots() reports vault errors
+            # Compared with the state of the last complete pass, not the published marker: a
+            # capture recorded after the change publishes the new state for its own copy, and
+            # every older snapshot still needs rewriting.
+            if current != self._scrubbed_for:
+                await self.scrub_snapshots()
+
     async def scrub_snapshots(self) -> None:
         """Give every config snapshot its vault-scrubbed copy, the only form the web service
         serves; all are rewritten after the vault changes (a new secret to remove)."""
@@ -1391,6 +1415,7 @@ class Service:
         except (CredentialError, OSError, ValueError) as exc:
             log.error("config snapshots not scrubbed for the web: %s", _error_text(exc))
             return
+        self._scrubbed_for = vault_state
         if written:
             log.info("wrote %d scrubbed config snapshot(s) for the web", written)
 
@@ -1551,6 +1576,7 @@ class Service:
                               for device in self.cfg.devices if device.name in self.fim_monitors]
                     tasks += [asyncio.create_task(self.exposure_loop(), name="exposure"),
                               asyncio.create_task(self.housekeeping_loop(), name="housekeeping"),
+                              asyncio.create_task(self.vault_watch_loop(), name="vault-watch"),
                               asyncio.create_task(self.notification_loop(), name="notifications")]
                     if self.cfg.syslog.enabled:
                         tasks.append(asyncio.create_task(self.syslog_loop(), name="syslog"))

@@ -30,6 +30,7 @@ with warnings.catch_warnings():  # asyncssh imports DSA support, which cryptogra
     warnings.filterwarnings("ignore", message="DSA is deprecated")
     import asyncssh
 
+from scalar.parse.nsconf import check_config
 from scalar.secrets.base import Credential
 
 log = logging.getLogger(__name__)
@@ -236,24 +237,32 @@ class SshClient:
     async def _exec(self, conn: asyncssh.SSHClientConnection, command: str) -> str:
         _enforce_read_only(command)
         limit = self.target.max_output_bytes
-        async with conn.create_process(command, term_type=None, encoding=None,
-                                       stdin=asyncssh.DEVNULL,
-                                       stderr=asyncssh.DEVNULL) as process:
-            chunks: list[bytes] = []
-            total = 0
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            # One deadline for opening the channel, starting the command and reading its
+            # output: an appliance that accepts the connection but never answers must not hold
+            # the device lock.
             async with asyncio.timeout(self.target.timeout * 5):
-                while True:
-                    chunk = await process.stdout.read(1 << 16)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > limit:
-                        process.terminate()
-                        raise SshError(f"{self.target.name}: output of {command!r} exceeds "
-                                       f"{limit} bytes")
-                    chunks.append(chunk)
-                await process.wait_closed()
-                status = process.exit_status
+                async with conn.create_process(command, term_type=None, encoding=None,
+                                               stdin=asyncssh.DEVNULL,
+                                               stderr=asyncssh.DEVNULL) as process:
+                    while True:
+                        chunk = await process.stdout.read(1 << 16)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > limit:
+                            process.terminate()
+                            raise SshError(f"{self.target.name}: output of {command!r} "
+                                           f"exceeds {limit} bytes")
+                        chunks.append(chunk)
+                    await process.wait_closed()
+                    status = process.exit_status
+        except TimeoutError:
+            await self.aclose()  # the connection may be wedged: start over next time
+            raise SshError(f"{self.target.name}: {command} timed out after "
+                           f"{self.target.timeout * 5:.0f} s") from None
         text = b"".join(chunks).decode("utf-8", "surrogateescape")
         first = text.lstrip().split("\n", 1)[0].strip()
         if error := _ERROR_RE.match(first):
@@ -274,10 +283,21 @@ class SshClient:
         return config_state_from(await self._run(NS_CONFIG))
 
     async def running_config(self) -> str:
-        return clean_output(await self._run(RUNNING_CONFIG))
+        return self._config(RUNNING_CONFIG, await self._run(RUNNING_CONFIG))
 
     async def saved_config(self) -> str:
-        return clean_output(await self._run(SAVED_CONFIG))
+        return self._config(SAVED_CONFIG, await self._run(SAVED_CONFIG))
+
+    def _config(self, command: str, output: str) -> str:
+        """Only a whole, parseable config is returned: the poller stores what it gets, so a
+        cut-off or garbled transfer must fail here (and be fetched again next time)."""
+        text = clean_output(output)
+        try:
+            check_config(text)
+        except ValueError as exc:
+            raise SshError(f"{self.target.name}: {command} did not return a usable "
+                           f"configuration: {exc}") from None
+        return text
 
     async def version_string(self) -> str:
         return clean_output(await self._run(VERSION)).strip()

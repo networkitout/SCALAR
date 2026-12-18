@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -71,6 +72,10 @@ class ReloadingVaultProvider:
     def get(self, name: str) -> Credential:
         return self.vault.get(name)
 
+    def state(self) -> str:
+        """The vault file's current state, in register_all()'s format (stat only)."""
+        return ":".join(str(part) for part in self._stat())
+
     def register_all(self) -> str:
         """Register every vault secret with the redaction registry (creating a Credential
         does) and return an identifier of this vault state, for re-scrubbing on change."""
@@ -91,11 +96,15 @@ class Runtime:
     _provider: ReloadingVaultProvider | None = field(default=None, init=False)
     _resolver: Resolver | None = field(default=None, init=False)
     _device_locks: dict[str, asyncio.Lock] = field(default_factory=dict, init=False)
+    # The daemon's open SSH connection per device (its config poller's), reused under the
+    # device lock by other checks so an appliance sees one SSH session per device.
+    live_ssh: dict[str, SshClient] = field(default_factory=dict, init=False)
 
-    def config_scrubber(self, text: str) -> str:
-        """Redact a config and remove every vault secret (daemon side: it holds the vault)."""
-        self.provider.register_all()
-        return registry.scrub(redact_config(text))
+    def config_scrubber(self, text: str) -> tuple[str, str]:
+        """Redact a config and remove every vault secret (daemon side: it holds the vault).
+        Returns the text and the vault state whose secrets were registered."""
+        vault_state = self.provider.register_all()
+        return registry.scrub(redact_config(text)), vault_state
 
     def device_lock(self, name: str) -> asyncio.Lock:
         return self._device_locks.setdefault(name, asyncio.Lock())
@@ -140,6 +149,18 @@ class Runtime:
             hostkey=d.ssh_hostkey or "",
             port=d.ssh_port or self.cfg.defaults.ssh_port,
         )
+
+    @contextlib.asynccontextmanager
+    async def ssh_session(self, d: Device) -> AsyncIterator[SshClient]:
+        """The daemon poller's open SSH connection to ``d`` (left open), or else a new one
+        closed afterwards. Use under the device lock. Not for credential tests: those must
+        log in afresh."""
+        live = self.live_ssh.get(d.name)
+        if live is not None:
+            yield live
+            return
+        async with self.ssh_client(d) as client:
+            yield client
 
     def ssh_client(self, d: Device) -> SshClient:
         """A read-only SSH client for ``d`` (config_source: ssh) with its SSH account. A login

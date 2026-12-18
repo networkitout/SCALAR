@@ -3,24 +3,37 @@
 # HTTPS site with a certificate for the same host name (for example kevlar), reusing that
 # certificate. Run as root:
 #   sudo sh deploy/docker/nginx-scalar-install.sh HOSTNAME [EXISTING_SITE]
-# EXISTING_SITE (default: the first other file in /etc/nginx/sites-enabled with an
-# ssl_certificate) is only read. If `nginx -t` fails, the SCALAR site and its enabled link are
-# put back as they were before this run (a rerun keeps a working site), so the existing sites
-# keep running unchanged.
+# EXISTING_SITE (default: the first other file in /etc/nginx/sites-enabled whose
+# ssl_certificate covers HOSTNAME) is only read. If `nginx -t` fails, the SCALAR site and its
+# enabled link are put back as they were before this run (a rerun keeps a working site), so the
+# existing sites keep running unchanged.
 set -eu
 name="${1:?usage: $0 HOSTNAME [EXISTING_SITE]}"
 here=$(cd "$(dirname "$0")" && pwd)
 site=/etc/nginx/sites-available/scalar
 link=/etc/nginx/sites-enabled/scalar
 
-src="${2:-$(grep -l -E '^[[:space:]]*ssl_certificate[[:space:]]' /etc/nginx/sites-enabled/* \
-    2>/dev/null | grep -v "^$link\$" | head -n1)}"
-[ -n "$src" ] || { echo "No existing site with ssl_certificate; pass EXISTING_SITE" >&2; exit 1; }
-cert=$(awk '$1 == "ssl_certificate" {sub(/;$/, "", $2); print $2; exit}' "$src")
-key=$(awk '$1 == "ssl_certificate_key" {sub(/;$/, "", $2); print $2; exit}' "$src")
-[ -r "$cert" ] && [ -r "$key" ] || { echo "Cannot read certificate/key named in $src" >&2; exit 1; }
-openssl x509 -in "$cert" -noout -checkhost "$name" | grep -q 'does match' \
-    || { echo "$cert does not cover $name" >&2; exit 1; }
+# Sets cert and key from site $1; succeeds when both are readable and the cert covers $name.
+usable() {
+    cert=$(awk '$1 == "ssl_certificate" {sub(/;$/, "", $2); print $2; exit}' "$1")
+    key=$(awk '$1 == "ssl_certificate_key" {sub(/;$/, "", $2); print $2; exit}' "$1")
+    [ -n "$cert" ] && [ -n "$key" ] && [ -r "$cert" ] && [ -r "$key" ] &&
+        openssl x509 -in "$cert" -noout -checkhost "$name" 2>/dev/null | grep -q 'does match'
+}
+
+src=""
+if [ -n "${2:-}" ]; then
+    usable "$2" || { echo "$2: no readable ssl_certificate/key covering $name" >&2; exit 1; }
+    src="$2"
+else
+    for candidate in /etc/nginx/sites-enabled/*; do
+        [ -f "$candidate" ] && [ "$candidate" != "$link" ] || continue
+        grep -q -E '^[[:space:]]*ssl_certificate[[:space:]]' "$candidate" || continue
+        if usable "$candidate"; then src="$candidate"; break; fi
+    done
+    [ -n "$src" ] || { echo "No enabled site has a readable certificate covering $name;" \
+        "pass EXISTING_SITE" >&2; exit 1; }
+fi
 
 sed -e "s/scalar\.example\.internal/$name/g" \
     -e "s#/etc/nginx/ssl/scalar\.crt#$cert#" \

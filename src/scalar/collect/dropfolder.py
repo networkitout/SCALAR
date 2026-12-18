@@ -7,8 +7,9 @@ SCALAR never writes, moves or deletes anything here. Every file is untrusted inp
   no set-id/sticky bits, not world-writable, and group-writable only by SCALAR's own group;
 * it is read only after it has not changed for ``settle_seconds`` (no half-written copies),
   at most ``max_bytes``, and must still be the same file, unchanged, after the read;
-* the content must be text that looks like ns.conf (a ``#NS<release> Build`` header or CLI
-  commands); archives such as Console/ADM ``.tgz`` backups are refused, never unpacked.
+* the content must be UTF-8 text that looks like ns.conf (a ``#NS<release> Build`` header or
+  CLI commands) and in which every line parses; archives such as Console/ADM ``.tgz`` backups
+  are refused, never unpacked.
 
 Names. Hidden files and temporary names (``.*``, ``*.tmp``, ``*.part``, ``*.partial``, ``*~``,
 ``*.swp``) are ignored. Accepted names end in ``.conf``, ``.cfg`` or ``.txt``, optionally
@@ -34,14 +35,13 @@ from typing import Any, Literal
 
 from scalar.collect.config_poller import ConfigPoller
 from scalar.detect.findings import Finding
-from scalar.parse.nsconf import VERBS, NsConfParseError, parse_command
+from scalar.parse.nsconf import check_config
 
 log = logging.getLogger(__name__)
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,200}\.(?:conf|cfg|txt)"
                       r"(?:\.[A-Za-z0-9_-]{1,40})?$", re.IGNORECASE)
 _IGNORED_SUFFIXES = (".tmp", ".part", ".partial", "~", ".swp", ".swx")
-_HEADER_LINES = 20
 REJECTED_LIMIT = 20
 
 
@@ -102,17 +102,6 @@ def _unsafe_mode(st: os.stat_result) -> str | None:
     if st.st_nlink != 1:
         return "hard-linked"
     return None
-
-
-def looks_like_nsconf(text: str) -> bool:
-    lines = [line.strip() for line in text.splitlines()[:_HEADER_LINES * 10]]
-    lines = [line for line in lines if line]
-    if not lines:
-        return False
-    if any(line.startswith("#NS") for line in lines[:_HEADER_LINES]):
-        return True
-    return any(line.split(None, 1)[0].lower() in VERBS for line in lines
-               if not line.startswith("#"))
 
 
 def normalize(text: str) -> str:
@@ -234,16 +223,7 @@ class DropFolder:
             raise ValueError("binary content (an archive or a Console/ADM backup?); "
                              "drop the ns.conf text instead")
         text = normalize(data.decode("utf-8", "surrogateescape"))
-        if not looks_like_nsconf(text):
-            raise ValueError("does not look like an ns.conf (no '#NS' header or CLI commands)")
-        for number, line in enumerate(text.splitlines(), 1):
-            try:
-                parse_command(line)
-            except NsConfParseError:
-                # A truncated copy often ends inside a quoted string. The line itself is not
-                # echoed: it may hold a secret.
-                raise ValueError(f"malformed ns.conf: line {number} cannot be parsed "
-                                 "(truncated copy?)") from None
+        check_config(text)  # UTF-8, looks like ns.conf, every line parses
         return text
 
 
@@ -271,6 +251,7 @@ class DropFolderCollector:
     poller: ConfigPoller
     stale_after: timedelta
     batch: int = 20
+    retries: int = 3  # per pass, for files that could not be read before
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     rejected: dict[str, Rejected] = field(default_factory=dict)  # file key -> why
     _unreadable: dict[str, Rejected] = field(default_factory=dict)  # I/O errors, retried
@@ -307,20 +288,33 @@ class DropFolderCollector:
                         break  # changed while listed: try again on the next pass
                     if text is None:
                         continue
-                    if older := [other.key for other in items[index + 1:]]:
-                        log.info("%s: drop folder baseline from %s; %d older file(s) marked "
-                                 "seen", self.device, item.name, len(older))
-                        await asyncio.to_thread(self.poller.mark_ingested, older)
-                    await self._ingest(item, text, emit, now)
-                    await asyncio.to_thread(self.poller.mark_baselined, item.kind, folder)
+                    older = [other.key for other in items[index + 1:]]
+                    if older:
+                        log.info("%s: drop folder baseline from %s; %d older file(s) kept as "
+                                 "history", self.device, item.name, len(older))
+                    await self._ingest(item, text, emit, now, baseline_folder=folder,
+                                       skip=older)
                     count += 1
                     break
             new = [item for item in new if item.kind in seen_kinds]
-        for item in new[:self.batch]:
+        # Up to ``batch`` files are ingested per pass, oldest first. Files that could not be
+        # read before get only ``retries`` attempts per pass, outside that budget, so a run of
+        # unreadable files cannot block newer backups.
+        ingested = retries = 0
+        remaining = 0
+        for position, item in enumerate(new):
+            if ingested >= self.batch:
+                remaining = sum(1 for other in new[position:] if other.key not in self._unreadable)
+                break
+            if item.key in self._unreadable:
+                if retries >= self.retries:
+                    continue
+                retries += 1
             text = await self._read(item)
             if isinstance(text, str):
                 await self._ingest(item, text, emit, now)
                 count += 1
+                ingested += 1
         for cache in (self.rejected, self._unreadable):
             while len(cache) > REJECTED_LIMIT:
                 cache.pop(next(iter(cache)))
@@ -338,7 +332,7 @@ class DropFolderCollector:
             "stale": self.is_stale(now, last_at),
             "stale_after_hours": self.stale_after.total_seconds() / 3600,
             "waiting": scan.waiting,
-            "backlog": max(0, len(new) - self.batch),
+            "backlog": remaining,
             "rejected": [{"name": item.name, "reason": item.reason}
                          for item in [*scan.rejected, *self.rejected.values(),
                                       *self._unreadable.values()]][-REJECTED_LIMIT:],
@@ -367,10 +361,13 @@ class DropFolderCollector:
         self._unreadable.pop(item.key, None)
         return text
 
-    async def _ingest(self, item: DropFile, text: str, emit: Emit, now: datetime) -> None:
+    async def _ingest(self, item: DropFile, text: str, emit: Emit, now: datetime, *,
+                      baseline_folder: str | None = None, skip: list[str] | None = None) -> None:
         meta = {"file": item.key, "file_name": item.name,
                 "file_modified": item.modified.isoformat(), "source": "dropfolder"}
-        await self._deliver(await self.poller.ingest(item.kind, text, meta, now), emit)
+        await self._deliver(await self.poller.ingest(item.kind, text, meta, now,
+                                                     baseline_folder=baseline_folder,
+                                                     skip=skip), emit)
 
     def is_stale(self, now: datetime, last_ingest: datetime | None) -> bool:
         return now - (last_ingest or self.started_at) > self.stale_after

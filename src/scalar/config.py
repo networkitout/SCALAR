@@ -196,6 +196,16 @@ class Device(_Strict):
             raise ValueError(f"{self.name}: config_source 'ssh' requires a pinned ssh_hostkey: "
                              "an OpenSSH public key line such as 'ssh-ed25519 AAAA...' "
                              "(ssh-keyscan output without the host name)")
+        if self.config_source is ConfigSource.SSH and self.ssh_hostkey:
+            # The regex accepts any Base64; parse the key as the daemon will, so a damaged
+            # edit is refused here instead of stopping collection at startup.
+            from scalar.transport.ssh import SshError, parse_hostkey  # asyncssh: loaded only here
+
+            try:
+                parse_hostkey(self.ssh_hostkey)
+            except SshError:
+                raise ValueError(f"{self.name}: ssh_hostkey is not a valid public key (damaged "
+                                 "or incomplete; copy the ssh-keyscan line again)") from None
         if self.config_source is ConfigSource.NITRO and not self.nitro:
             raise ValueError(f"{self.name}: config_source 'nitro' requires nitro: true; "
                              "choose dropfolder or ssh to run without NITRO")

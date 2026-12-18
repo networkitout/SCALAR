@@ -1023,7 +1023,9 @@ class Administration:
                 poller, timedelta(hours=cfg.dropfolder_stale_hours(device)))
             await collector.collect(keep)
             return found
-        async with config_reader(self.rt, device) as client:
+        reader = (self.rt.ssh_session(device) if device.config_source == "ssh"
+                  else config_reader(self.rt, device))
+        async with reader as client:
             for finding in await poller.tick(client):
                 await keep(finding)
         await asyncio.to_thread(poller.acknowledge)
@@ -1049,7 +1051,7 @@ class Administration:
                 with contextlib.suppress(ValueError):
                     result["version"] = version_from_config(text, device.firmware_variant).raw
         elif device.config_source == "ssh":
-            async with self.rt.ssh_client(device) as ssh:
+            async with self.rt.ssh_session(device) as ssh:
                 running, saved = await ssh.running_config(), await ssh.saved_config()
                 result.update({"version": await ssh.version_string(),
                                "state": await ssh.config_state(),

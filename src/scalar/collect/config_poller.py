@@ -123,10 +123,16 @@ class ConfigPoller:
         return await self._complete(state, inflight, client)
 
     async def ingest(self, kind: str, text: str, meta: dict[str, str],
-                     now: datetime | None = None) -> list[Finding]:
+                     now: datetime | None = None, *, baseline_folder: str | None = None,
+                     skip: list[str] | None = None) -> list[Finding]:
         """Record one config of one kind delivered as a file. ``meta["file"]`` (a key for
         the file) is remembered in the same state write that stores the findings, so a file is
-        never ingested twice; until acknowledge(), the findings are returned again instead."""
+        never ingested twice; until acknowledge(), the findings are returned again instead.
+
+        With ``baseline_folder`` the file is the quiet baseline for this kind from that folder
+        (no findings, even against snapshots from an earlier source). Its baseline marker and
+        the ``skip`` keys (older files, kept as history) are committed in that same write, so a
+        restart either redoes the whole decision or finds it done."""
         if kind not in ("running", "saved"):
             raise ValueError(f"unknown config kind {kind!r}")
         now = now or datetime.now(UTC)
@@ -137,12 +143,15 @@ class ConfigPoller:
         if inflight is None:
             inflight = self._inflight(text if kind == "running" else None,
                                       text if kind == "saved" else None, dict(meta), now)
+            if baseline_folder is not None:
+                inflight["baseline"] = {"kind": kind, "folder": baseline_folder,
+                                        "skip": list(skip or [])}
             state["inflight"] = inflight
             self.store.set_state(self.device, state)
         return await self._complete(state, inflight, None)
 
     def ingested(self) -> set[str]:
-        """File keys ingest() has completed or mark_ingested() recorded."""
+        """File keys ingest() has completed or kept as history at a baseline."""
         state = self.store.get_state(self.device)
         keys = set(state.get("ingested", []))
         inflight = state.get("inflight") or {}
@@ -158,13 +167,6 @@ class ConfigPoller:
             return set()
         return set(state.get("baselined_kinds", []))
 
-    def mark_baselined(self, kind: str, folder: str) -> None:
-        state = self.store.get_state(self.device)
-        kinds = (set(state.get("baselined_kinds", []))
-                 if state.get("baseline_folder") == folder else set())
-        state.update(baseline_folder=folder, baselined_kinds=sorted(kinds | {kind}))
-        self.store.set_state(self.device, state)
-
     def prune_ingested(self, present: set[str]) -> None:
         """Forget ingested keys of files no longer in the folder (bounds the state)."""
         state = self.store.get_state(self.device)
@@ -173,13 +175,6 @@ class ConfigPoller:
         if len(kept) != len(known):
             state["ingested"] = kept
             self.store.set_state(self.device, state)
-
-    def mark_ingested(self, keys: list[str]) -> None:
-        """Record files as seen without ingesting them (older history at first sight)."""
-        state = self.store.get_state(self.device)
-        known = state.get("ingested", [])
-        state["ingested"] = [*known, *(key for key in keys if key not in known)]
-        self.store.set_state(self.device, state)
 
     def _inflight(self, running: str | None, saved: str | None, marker: dict[str, str],
                   now: datetime) -> dict[str, Any]:
@@ -209,15 +204,24 @@ class ConfigPoller:
                 self.device, kind, document["sha256"], datetime.fromisoformat(document["at"]),
                 document["meta"]) if document else None)
         observed = datetime.fromisoformat(inflight["at"])
+        baseline = inflight.get("baseline")
         findings = await self._evaluate(inflight["running"], inflight["saved"],
                                         inflight["marker"], state, observed,
-                                        (previous_snapshots[0], previous_snapshots[1]), client)
+                                        (previous_snapshots[0], previous_snapshots[1]), client,
+                                        quiet=baseline is not None)
         marker = inflight["marker"]
         if file := marker.get("file"):
-            ingested = [key for key in state.get("ingested", []) if key != file]
+            skipped = set(baseline["skip"]) if baseline else set()
+            ingested = [key for key in state.get("ingested", [])
+                        if key != file and key not in skipped]
             # Bounded by the folder: the collector prunes keys of files that are gone.
-            state["ingested"] = [*ingested, file]
+            state["ingested"] = [*ingested, *sorted(skipped), file]
             state["last_ingest"] = observed.isoformat()
+            if baseline:
+                kinds = (set(state.get("baselined_kinds", []))
+                         if state.get("baseline_folder") == baseline["folder"] else set())
+                state.update(baseline_folder=baseline["folder"],
+                             baselined_kinds=sorted(kinds | {baseline["kind"]}))
         else:
             state.update(marker=marker, last_full=observed.isoformat())
         state["pending_findings"] = [finding_document(finding) for finding in findings]
@@ -247,9 +251,10 @@ class ConfigPoller:
     async def _evaluate(self, running: str | None, saved: str | None, marker: dict[str, str],
                         state: dict[str, Any], now: datetime,
                         previous: tuple[Snapshot | None, Snapshot | None] | None = None,
-                        client: ConfigReader | None = None) -> list[Finding]:
+                        client: ConfigReader | None = None, *,
+                        quiet: bool = False) -> list[Finding]:
         """Record and compare whichever of running/saved is given. Drift and the tamper check
-        need both from one capture."""
+        need both from one capture. ``quiet``: record only (a new source's baseline)."""
         prev_r, prev_s = previous if previous is not None else (
             self.store.latest(self.device, "running"), self.store.latest(self.device, "saved"))
         findings: list[Finding] = []
@@ -266,15 +271,15 @@ class ConfigPoller:
             changed = prev is None or prev.meta.get("norm") != norm
             # A firmware upgrade changes only the "#NS<release> Build" comment, which the norm
             # ignores: keep that snapshot (firmware is read from it) without a change finding.
-            upgraded = prev is not None and prev.meta.get("header", header) != header
+            upgraded = prev is not None and self._previous_header(prev) != header
             snap = (self.store.put(self.device, kind, text,
                                    {"norm": norm, "header": header, **meta_marker},
                                    now)[0] if changed or upgraded else prev)
             assert snap is not None
             captured[kind] = (lines, norm, changed, snap, prev)
 
-        baseline = (prev_r is None or prev_s is None) if paired else all(
-            entry[4] is None for entry in captured.values())
+        baseline = quiet or ((prev_r is None or prev_s is None) if paired else all(
+            entry[4] is None for entry in captured.values()))
         if baseline:
             log.info("%s: baseline recorded (%s)", self.device, ", ".join(
                 f"{len(entry[0])} {kind} lines" for kind, entry in captured.items()))
@@ -313,6 +318,18 @@ class ConfigPoller:
         else:
             state.pop("drift_reported", None)
         return findings
+
+    def _previous_header(self, prev: Snapshot) -> str:
+        """The firmware header of a stored snapshot. Snapshots from before the header was
+        recorded in their metadata are read back, so an upgrade is not missed."""
+        if (header := prev.meta.get("header")) is not None:
+            return str(header)
+        try:
+            return _header(self.store.content(prev.sha256))
+        except (OSError, ValueError) as exc:
+            log.warning("%s: previous snapshot %s unreadable (%s); firmware header unknown",
+                        self.device, prev.sha256[:12], type(exc).__name__)
+            return ""
 
     def _tamper_check(self, r_lines: list[str], s_lines: list[str], snap_id: str,
                       marker: dict[str, str], prev_meta: dict[str, Any]) -> list[Finding]:
