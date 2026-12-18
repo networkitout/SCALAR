@@ -21,6 +21,8 @@ defaults:
   nitro_credential: local:sc_nitro     # least-privilege NITRO account (scalar_ro cmdPolicy)
   # Reserved for a future active-collection release; unused while every device is in observe mode.
   sweep_credential: local:sc_sweep
+  ssh_credential: local:sc_ssh         # read-only SSH account for config_source: ssh devices
+  ssh_interval: 300                    # seconds between SSH config checks
   nitro_port: 443
   ssh_port: 22
   # ca_bundle: /etc/scalar/ca.pem  # if mgmt certs are CA-issued; otherwise pin per device
@@ -36,6 +38,11 @@ defaults:
     credential: local:sc_fim   # separate listing account (`scalar snippets` prints it)
     webroot_interval: 600      # Tier B web-root walk, 300-900 s; Tier A runs every config probe
     rehash_interval: 900       # re-hash unchanged files so a forged mtime cannot hide an edit
+  # ns.conf files from backup tooling (config_source: dropfolder), under paths.dropfolder.
+  dropfolder:
+    stale_after_hours: 26      # alert when no new file arrives for this long
+    max_bytes: 33554432        # larger files are refused
+    settle_seconds: 60         # a file is read only once it has not changed for this long
 
 devices: []
   # Add appliances in the dashboard (Settings) or here. Each entry, in observe mode
@@ -47,6 +54,12 @@ devices: []
   #     syslog_sources: [192.0.2.10]         # NSIP and any SNIPs that send syslog
   #     timezone: UTC
   #     date_format: YYYYMMDD
+  # Without NITRO (README, "Collecting ns.conf without NITRO"):
+  #   - name: ns-gw-02
+  #     nsip: 192.0.2.11
+  #     config_source: ssh                   # or dropfolder: /var/lib/scalar-drop/ns-gw-02/
+  #     nitro: false                         # no sc_nitro account or spki_pin needed
+  #     ssh_hostkey: "ssh-ed25519 AAAA..."   # ssh-keyscan output without the host name
 
 ha_pairs: []
   # - name: gw-pair-1

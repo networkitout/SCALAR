@@ -1,7 +1,7 @@
 # SCALAR on Docker (see README, "Install with Docker"). One-time setup is automatic:
 #   docker compose up -d --build
-# Data: named volumes, plus docker-data/config (config.yaml) and docker-data/export
-# (escrow files, vault backups) on the host. Threat model: docs/threat-model.md.
+# Data: named volumes, plus docker-data/config (config.yaml), docker-data/export
+# (escrow files, vault backups) and docker-data/dropfolder (ns.conf drops, read-only) on the host. Threat model: docs/threat-model.md.
 name: scalar
 
 x-app: &app
@@ -24,6 +24,16 @@ x-config-rw: &config-rw
 x-config-ro: &config-ro
   <<: *config-rw
   read_only: true
+
+# ns.conf files written by your backup tooling (config_source: dropfolder), one subfolder per
+# device name. Read-only, and mounted only into the daemon: SCALAR never changes it. Let the
+# backup account write here with group 10001 (scalar) able to read; see README.
+x-dropfolder: &dropfolder
+  type: bind
+  source: ${SCALAR_DROPFOLDER_DIR:-./docker-data/dropfolder}
+  target: /var/lib/scalar-drop
+  read_only: true
+  bind: {create_host_path: true}
 
 x-export: &export
   type: bind
@@ -106,6 +116,7 @@ services:
       - logs:/var/log/scalar
       - run:/run/scalar
       - db-secret:/run/scalar-db:ro
+      - *dropfolder
     depends_on:
       migrate: {condition: service_completed_successfully}
 

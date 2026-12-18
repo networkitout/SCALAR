@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+**Collection without NITRO.** Each device now chooses where its ns.conf and firmware build
+come from (`config_source`), and whether NITRO is used at all (`nitro`). Existing
+configurations are unchanged: both default to NITRO.
+- `config_source: ssh` reads the running and saved config, change times and firmware over
+  read-only SSH (asyncssh). Only four `show` commands can be sent, enforced in code; the host
+  key is pinned with `ssh_hostkey`; one attempt per connection with the `sc_ssh` vault
+  credential (password or SSH key), never retried after a rejection. `scalar snippets` prints
+  the `sc_ssh` account and its command policy.
+- `config_source: dropfolder` ingests ns.conf files written by existing backup tooling into the
+  same snapshot history, so diffs, risk scoring, forensics and `/api/v1/devices/<name>/config`
+  work unchanged. Files are untrusted: size limits, no symlinks, hard links, set-id or
+  world-writable files, no archives, read only once settled. A name containing `running` is a
+  running config; anything else is a saved ns.conf. The firmware build comes from the
+  `#NS14.1 Build 47.46` header, and the CVE feature gates from the config text.
+  `dropfolder-stale` fires when no new file arrives within `stale_after_hours`.
+- With `nitro: false` a device needs no NITRO account, TLS pin or CA bundle. File-integrity
+  monitoring, log pulls and live feature detection report "not available for this source"
+  instead of failing health.
+- Each device's source and its health appear in `status.json` (`source`, `config`), on the
+  Health page, in the Settings device editor and in `/api/v1/devices`. `nitro` in
+  `status.json` keeps its meaning for NITRO-sourced devices.
+- The drop folder (`paths.dropfolder`, default `/var/lib/scalar-drop`) is read-only in
+  `deploy/scalar.service` (`ReadOnlyPaths=`) and a read-only bind mount (`docker-data/dropfolder`)
+  for the `scalar` container in `compose.yaml`. Docker egress rules open the SSH port for
+  `ssh` devices. New dependency: `asyncssh`.
+- `mode: active` (SSH log pulls and host sweeps) is still unavailable; its warning now points
+  to `config_source: ssh`.
+
 **Programmatic API.** A stable, read-only JSON API under `/api/v1` on the dashboard service,
 authenticated with expiring bearer tokens. *Platform* tokens belong to the installation and
 survive staff changes: administrators manage them under Users > API tokens or with `scalar web

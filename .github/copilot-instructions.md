@@ -37,11 +37,16 @@ NetScalers ──syslog──▶ rsyslog ──▶ per-node log files ──▶ 
            └─▶ findings/snapshot store
 ```
 
-- `transport/nitro.py` — the only path to appliances. A request hook (`_enforce_read_only`)
+- `transport/nitro.py` — the default path to appliances. A request hook (`_enforce_read_only`)
   refuses any HTTP method except GET, plus POST to `/nitro/v1/config/login|logout`. Never add a
   code path that issues a mutating NITRO call; add emulator coverage instead
   (`tests/emulator/nitro.py` is a stateful `httpx.MockTransport` fake mirroring real
   login/logout/session-expiry/permission-denied behavior).
+- `transport/ssh.py` — read-only SSH for `config_source: ssh` (asyncssh). `_run` refuses any
+  command outside `ALLOWED_COMMANDS` (exact match), the host key is pinned, and a rejected login
+  is never retried. Extend `tests/emulator/ssh.py` (a real in-process asyncssh server) rather than
+  mocking. `collect/dropfolder.py` reads ns.conf files from backup tooling as untrusted input and
+  never writes to the folder. `collect/sources.py` picks each device's config/firmware source.
 - `secrets/` — `SecretProvider` protocol (`base.py`) with `vault.py` (AES-256-GCM, versioned
   JSON, atomic write + `.bak`), `systemd_creds.py` (key sealing), `resolver.py` (`local:<name>`
   refs). Credentials are decrypted just-in-time and registered with `redact.py`'s
@@ -68,8 +73,9 @@ NetScalers ──syslog──▶ rsyslog ──▶ per-node log files ──▶ 
 - **Read-only toward NetScalers is a hard invariant**, enforced in code (not just by convention)
   in the NITRO transport. Any new appliance-facing feature must go through the same guard or
   print commands for an admin to run manually (see `appliance.py` / `scalar snippets`).
-- Devices default to `mode: observe` (NITRO only); SSH log pulls/host sweeps are opt-in per
-  device only after `scalar probe` passes.
+- Devices default to `mode: observe` and `config_source: nitro`; `config_source: ssh |
+  dropfolder` with `nitro: false` collects without NITRO. SSH log pulls/host sweeps
+  (`mode: active`) are not implemented.
 - Secrets: register every decrypted value with `scalar.redact.registry`; use
   `RedactingFilter` on loggers that might see secret-adjacent data.
 - Ruff config (`pyproject.toml`) ignores `S101` (assert) and relaxes `S`/`B`/`E501` for

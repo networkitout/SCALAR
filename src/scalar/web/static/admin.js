@@ -267,16 +267,18 @@ const AdminUI = (() => {
     catch { deviceCredentials = { items: [], error: "Stored credentials are unavailable. Check vault and daemon status." }; }
   }
 
-  function credentialSelector(value, path, redraw, disabled) {
-    const credentials = deviceCredentials.items.filter((credential) => credential.has_password !== false);
-    const defaultRef = settingsDraft.document.defaults.nitro_credential;
+  function credentialSelector(value, path, redraw, disabled, defaultKey = "nitro_credential", label = "Stored credential") {
+    // NITRO logs in with a password only; the SSH account may use a key instead.
+    const ssh = defaultKey === "ssh_credential";
+    const credentials = deviceCredentials.items.filter((credential) => credential.has_password !== false || (ssh && credential.has_ssh_key));
+    const defaultRef = settingsDraft.document.defaults[defaultKey];
     const inherited = credentials.find((credential) => `local:${credential.name}` === defaultRef);
     const defaultLabel = inherited ? `${inherited.name} (${inherited.username})` : `${defaultRef} - not available`;
     const choices = [["", `Use default: ${defaultLabel}`], ...credentials.map((credential) => [
       `local:${credential.name}`, `${credential.name} (${credential.username})`
     ])];
     if (value && !choices.some(([reference]) => reference === value)) choices.push([value, `${value} - not available`]);
-    const input = field("Stored credential", "select", value || "", {
+    const input = field(label, "select", value || "", {
       disabled: disabled || !!deviceCredentials.error, choices
     });
     input.input.addEventListener("change", () => assign(path, input.value() || null));
@@ -311,10 +313,41 @@ const AdminUI = (() => {
     pin.input.addEventListener("input", () => assign([...path, "spki_pin"], pin.value().trim() || null));
     pinning.input.addEventListener("change", () => { assign([...path, "spki_pinning"], pinning.value()); updateTlsFields(); });
     ca.input.addEventListener("input", () => assign([...path, "ca_bundle"], ca.value().trim() || null));
+    const sourceChoices = [["nitro", "NITRO (HTTPS API)"], ["ssh", "SSH, read-only show commands"], ["dropfolder", "Drop folder (backup tooling)"]];
+    const configSource = device.config_source || "nitro";
+    const sourceField = field("Configuration source", "select", configSource, { disabled, choices: sourceChoices });
+    const nitroField = field("Use NITRO (firmware, feature detection, FIM, log pulls)", "checkbox", device.nitro !== false, { disabled: disabled || configSource === "nitro" });
+    sourceField.input.addEventListener("change", () => {
+      assign([...path, "config_source"], sourceField.value());
+      if (sourceField.value() === "nitro") assign([...path, "nitro"], true);
+      redraw();
+    });
+    nitroField.input.addEventListener("change", () => { assign([...path, "nitro"], nitroField.value()); redraw(); });
+    const nitroOn = configSource === "nitro" || device.nitro !== false;
+    for (const wrapper of [pinning.wrapper, pin.wrapper, ca.wrapper]) if (!nitroOn) wrapper.hidden = true;
+    const sourceFields = [];
+    if (configSource === "ssh") {
+      const hostkey = field("Pinned SSH host key (ssh-keyscan line without the host)", "text", device.ssh_hostkey || "", { disabled, required: true });
+      hostkey.input.placeholder = "ssh-ed25519 AAAA...";
+      hostkey.input.addEventListener("input", () => assign([...path, "ssh_hostkey"], hostkey.value().trim() || null));
+      sourceFields.push(credentialSelector(device.ssh_credential, [...path, "ssh_credential"], redraw, disabled, "ssh_credential", "SSH credential"), hostkey.wrapper);
+    }
+    if (configSource === "dropfolder") {
+      const dropRoot = settingsDraft.document.paths?.dropfolder || "/var/lib/scalar-drop";
+      const folder = field("Drop folder (host-managed path)", "text", device.dropfolder?.path || "", { disabled });
+      folder.input.placeholder = `${dropRoot}/${device.name || "<device name>"}`;
+      folder.input.addEventListener("input", () => assign([...path, "dropfolder"], { ...(device.dropfolder || {}), path: folder.value().trim() || null }));
+      const staleHours = field("Alert when no new file for (hours)", "number", device.dropfolder?.stale_after_hours ?? "", { disabled, min: 1, max: 744 });
+      staleHours.input.placeholder = String(settingsDraft.document.defaults.dropfolder?.stale_after_hours ?? 26);
+      staleHours.input.addEventListener("input", () => assign([...path, "dropfolder"], { ...(device.dropfolder || {}), stale_after_hours: staleHours.value() ? Number(staleHours.value()) : null }));
+      sourceFields.push(folder.wrapper, staleHours.wrapper);
+    }
     const basics = element("div", { class: "settings-fields" }, [
-      name.wrapper, address.wrapper, credentialSelector(device.nitro_credential, [...path, "nitro_credential"], redraw, disabled), pinning.wrapper, pin.wrapper, ca.wrapper
+      name.wrapper, address.wrapper, sourceField.wrapper, nitroField.wrapper, ...sourceFields,
+      ...(nitroOn ? [credentialSelector(device.nitro_credential, [...path, "nitro_credential"], redraw, disabled)] : []), pinning.wrapper, pin.wrapper, ca.wrapper
     ]);
-    const advancedKeys = ["nitro_port", "firmware_variant", "syslog_sources", "timezone", "date_format"];
+    if (!nitroOn) basics.append(element("p", { class: "table-note", text: "NITRO is off: file-integrity monitoring, appliance log pulls and live feature detection are not available for this device. Firmware comes from the configured source." }));
+    const advancedKeys = [...(nitroOn ? ["nitro_port"] : []), ...(configSource === "ssh" ? ["ssh_port"] : []), "firmware_variant", "syslog_sources", "timezone", "date_format"];
     const advanced = element("details", { class: "device-advanced" }, [
       element("summary", {}, [icon("settings-2"), "Advanced"]),
       element("div", { class: "settings-fields" }, advancedKeys.map((key) =>
@@ -322,7 +355,7 @@ const AdminUI = (() => {
     ]);
     const root = element("div", {}, [basics, advanced]);
     if (device.mode !== "observe") root.prepend(element("div", { class: "notice warning" }, [
-      "Active SSH collection is unavailable.",
+      "Active mode (SSH log pulls and host sweeps) is unavailable. For read-only SSH config collection choose the SSH configuration source.",
       element("button", { type: "button", class: "secondary-button", disabled,
         onclick: () => { assign([...path, "mode"], "observe"); redraw(); }, text: "Use read-only mode" })
     ]));

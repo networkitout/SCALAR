@@ -28,6 +28,15 @@ FIPS_BRANCH = {"13.1": 37}
 FIPS_MIN_MINOR = 100
 
 
+# The first line of ns.conf / `show ns runningConfig`: "#NS14.1 Build 47.46" (no colon).
+_HEADER_RE = re.compile(
+    r"^#NS(?P<release>\d+\.\d+)(?:[-_ ](?P<variant>FIPS|NDcPP|NDCPP))?"
+    r"\s+Build\s+(?P<major>\d+)\.(?P<minor>\d+)\b",
+    re.IGNORECASE,
+)
+_HEADER_SCAN_LINES = 20
+
+
 class VersionParseError(ValueError):
     pass
 
@@ -90,3 +99,18 @@ def parse_version(raw: str, variant_override: str | None = None) -> NsVersion:
     if variant not in (None, "fips", "ndcpp"):
         raise VersionParseError(f"unknown variant {variant!r}")
     return NsVersion(release, build, variant, inferred, raw.strip())
+
+
+def version_from_config(text: str, variant_override: str | None = None) -> NsVersion:
+    """The firmware build from an ns.conf header (``#NS14.1 Build 47.46``). Only the leading
+    comment block is searched, so a comment further down cannot claim another build."""
+    for line in text.splitlines()[:_HEADER_SCAN_LINES]:
+        line = line.strip()
+        if line and not line.startswith("#"):
+            break  # the header precedes every command
+        m = _HEADER_RE.match(line)
+        if m:
+            variant = f"-{m['variant']}" if m["variant"] else ""
+            return parse_version(f"NS{m['release']}{variant}: Build {m['major']}.{m['minor']}",
+                                 variant_override)
+    raise VersionParseError("no '#NS<release> Build <build>' header in the configuration")

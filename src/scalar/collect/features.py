@@ -1,7 +1,9 @@
-"""Work out which exploitability gates apply to a device (read-only NITRO queries).
+"""Work out which exploitability gates apply to a device.
 
-A gate that can't be determined (for example, the cmdPolicy denies the query) stays None,
-and the exposure check reports "possibly exposed" rather than guessing.
+detect_features() asks NITRO (read-only queries). A gate that can't be determined (for
+example, the cmdPolicy denies the query) stays None, and the exposure check reports "possibly
+exposed" rather than guessing. features_from_config() reads the same gates from ns.conf text,
+for devices collected without NITRO (drop folder, SSH): a complete config shows absence too.
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ import ipaddress
 import logging
 
 from scalar.detect.exposure import DeviceFeatures
+from scalar.parse.nsconf import Command, NsConfParseError, parse_command
 from scalar.transport.nitro import NitroClient, NitroError
 
 log = logging.getLogger(__name__)
@@ -80,3 +83,42 @@ async def detect_features(c: NitroClient) -> DeviceFeatures:
         ipv6_lb=v6,
         hdx_content_routing=await _hdx_cr(c),
     )
+
+
+def _commands(text: str) -> list[Command]:
+    commands = []
+    for line in text.splitlines():
+        try:
+            command = parse_command(line)
+        except NsConfParseError:
+            continue
+        if command is not None and command.verb == "add":
+            commands.append(command)
+    return commands
+
+
+def _ipv6_entity(command: Command) -> bool:
+    address = command.positional[0] if command.positional else ""
+    return (_is_ipv6(address.strip('"'))
+            or any(value.strip('"').upper() == "YES" for value in command.option("IPv6Address")
+                   or ())
+            or any(value.strip('"').upper() == "AAAA" for value in command.option("queryType")
+                   or ()))
+
+
+def features_from_config(text: str) -> DeviceFeatures:
+    """The exposure gates from a complete ns.conf (running config preferred). An empty or
+    unparseable config determines nothing."""
+    commands = _commands(text)
+    if not commands:
+        return DeviceFeatures()
+    objects = {command.object for command in commands}
+    gateway = bool(objects & {"vpn vserver", "authentication vserver"})
+    idp = "authentication samlidpprofile" in objects
+    saml = idp or "authentication samlaction" in objects
+    ipv6 = any(command.object in ("server", "service") and _ipv6_entity(command)
+               for command in commands)
+    hdx = any(command.object == "cr vserver" and command.positional
+              and command.positional[0].strip('"').upper() == "HDX" for command in commands)
+    return DeviceFeatures(gateway_or_aaa=gateway, saml_idp=idp, saml=saml, ipv6_lb=ipv6,
+                          hdx_content_routing=hdx)

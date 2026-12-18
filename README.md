@@ -49,7 +49,9 @@ every missing item before it changes anything. Ubuntu 22.04 has systemd 249 and 
 You need:
 
 - **Network access:** the server must reach each NetScaler's management IP (NSIP) on HTTPS
-  (TCP 443), and the NetScalers must reach the server on TCP 514 to send syslog.
+  (TCP 443), and the NetScalers must reach the server on TCP 514 to send syslog. Without
+  NITRO, see [Collecting ns.conf without NITRO](#collecting-nsconf-without-nitro): read-only
+  SSH needs TCP 22 instead, and a drop folder needs no connection to the appliance at all.
 - **A NetScaler administrator** to apply the commands SCALAR prints. They create read-only
   accounts for SCALAR and a syslog target; SCALAR never changes an appliance itself.
 - **Notification destinations** (optional): an SMTP relay, a SIEM that accepts syslog over
@@ -73,7 +75,7 @@ file):
 
 | Section | What to set |
 |---|---|
-| `devices` | One entry per appliance: `name` (your label for it), `nsip` (its management IP) and `syslog_sources` (the NSIP plus any SNIPs that send syslog). Keep `mode: observe`. Set `spki_pin` from `scalar device pin` (a later step) |
+| `devices` | One entry per appliance: `name` (your label for it), `nsip` (its management IP) and `syslog_sources` (the NSIP plus any SNIPs that send syslog). Keep `mode: observe`. Set `spki_pin` from `scalar device pin` (a later step). Without NITRO, set `config_source` and `nitro: false` ([below](#collecting-nsconf-without-nitro)) |
 | `ha_pairs` | One entry per HA pair, naming its two devices. Leave it empty if you have no pairs |
 | `notify` | Only the destinations you use; SCALAR tries every one listed. Shapes below |
 | `syslog.admin_networks`, `syslog.admin_users` | The networks your administrators work from and their user names. Left empty, the rules that flag administration from elsewhere stay off |
@@ -110,6 +112,98 @@ Leave everything else at its default unless you have a reason to change it. `tim
 `date_format` already match the syslog settings that `scalar snippets` gives the appliances.
 `scalar config validate` checks the file's structure; it doesn't check that pins or
 addresses are real.
+
+#### Collecting ns.conf without NITRO
+
+Each device chooses where its running and saved ns.conf and its firmware build come from.
+Existing entries don't change: `config_source` defaults to `nitro` and `nitro` to `true`.
+
+| `config_source` | ns.conf from | Firmware build from (with `nitro: false`) | Appliance access |
+|---|---|---|---|
+| `nitro` (default) | NITRO `nsrunningconfig` / `nssavedconfig` | NITRO | HTTPS, `sc_nitro` |
+| `ssh` | `show ns runningConfig`, `show ns ns.conf` over read-only SSH | `show ns version` | SSH, `sc_ssh` |
+| `dropfolder` | files your backup tooling writes | the `#NS14.1 Build 47.46` header of the newest file | none |
+
+`nitro: false` turns NITRO off for the device entirely: it then needs no `sc_nitro` account,
+`spki_pin` or CA bundle. The NITRO-only features report *not available for this source* on the
+Health page, in `status.json` and in `/api/v1/devices` instead of failing: file-integrity
+monitoring (`fim`), appliance log pulls, and live feature detection. CVE exposure is still
+assessed, with the feature gates (Gateway/AAA, SAML, IPv6, HDX) read from the collected
+config. Keep `nitro: true` on an `ssh` or `dropfolder` device to take ns.conf from that source
+but firmware, features, FIM and log pulls from NITRO. Changing `config_source` or `nitro` is
+host-managed (like `nsip`), and turning NITRO off raises a "coverage reduced" finding.
+
+```yaml
+devices:
+  - name: ns-gw-01                 # read-only SSH
+    nsip: 192.0.2.10
+    config_source: ssh
+    nitro: false
+    ssh_hostkey: "ssh-ed25519 AAAAC3Nz..."   # ssh-keyscan -t ed25519 192.0.2.10, without the host
+    # ssh_credential: local:sc_ssh            # the default (defaults.ssh_credential)
+    # ssh_port: 22
+    syslog_sources: [192.0.2.10]
+  - name: ns-gw-02                 # drop folder: /var/lib/scalar-drop/ns-gw-02/
+    nsip: 192.0.2.11
+    config_source: dropfolder
+    nitro: false
+    # dropfolder: {path: /srv/backups/ns-gw-02, stale_after_hours: 26}
+    syslog_sources: [192.0.2.11]
+defaults:
+  ssh_interval: 300                # seconds between SSH checks (min 60)
+  dropfolder: {stale_after_hours: 26, max_bytes: 33554432, settle_seconds: 60}
+paths:
+  dropfolder: /var/lib/scalar-drop # host-managed; one subfolder per device name
+```
+
+**Read-only SSH.** SCALAR sends only `show ns config` (change and save times), `show ns
+runningConfig`, `show ns ns.conf` and `show ns version`. The allowlist is enforced in code
+(`src/scalar/transport/ssh.py`), not just by the appliance's command policy, and it never asks
+for a shell or PTY. The host key must match `ssh_hostkey` exactly, so a changed key fails
+before any credential is sent and raises a critical finding. The `sc_ssh` vault entry logs in
+with its SSH private key if it has one, otherwise with its password; either way it tries once
+per connection, and a rejected credential is never retried (the same lockout guard as NITRO).
+One connection per device stays open between checks, which run every `defaults.ssh_interval`
+seconds, because the appliance logs every SSH command. `scalar snippets` prints the `sc_ssh`
+account with a command policy that allows exactly those commands. Store its password with
+`scalar cred set sc_ssh` and check it with `scalar cred test sc_ssh` and `scalar probe <device>`.
+
+**Drop folder.** Point your existing backup job (a NetScaler Console/ADM export step, an
+`scp` cron job, an Ansible `fetch` of `/nsconfig/ns.conf`) at
+`<paths.dropfolder>/<device name>/`, or set `dropfolder.path` per device. SCALAR only reads
+this folder: it never moves, renames or deletes files, and remembers what it has ingested.
+- **Running or saved:** a file whose name contains `running` (any case) is a running config,
+  for example a saved `show ns runningConfig` output named `ns-gw-02.running.20261218.txt`.
+  Every other accepted name is a saved ns.conf. Accepted names end in `.conf`, `.cfg` or
+  `.txt`, optionally with one more suffix (`ns.conf`, `ns.conf.0`, `ns.conf.20261218T0200`).
+  Dotfiles and `*.tmp`, `*.part`, `*.partial`, `*.swp`, `*~` are ignored, so write to a
+  temporary name and rename.
+- **What it does with them:** each new file is diffed against the previous file of the same
+  kind, risk-scored and checked by the forensic rules, like a NITRO poll. It lands in the same
+  snapshot history, so the Configurations page and `/api/v1/devices/<name>/config` show it.
+  Files are processed oldest first. The first time a folder (or a kind of file) is read, only
+  its newest running and saved files become the baseline; older ones are marked seen and not
+  alerted on. There is no running-vs-saved drift or ns.conf tamper check, because files from separate jobs
+  aren't one capture and carry no appliance save state. Changes from files are not attributed
+  to ns.log commands either: a file can arrive hours after the change. A renamed file (local
+  rotation) keeps its identity and is not ingested again.
+- **Untrusted input:** a file is read only once it hasn't changed for `settle_seconds`, up to
+  `max_bytes`, and only if it is a regular file (not a symlink, not hard-linked), without
+  set-id bits, not world-writable, and group-writable only by group `scalar`. The folder must
+  not be a symlink or world-writable. The content must be text that looks like ns.conf;
+  archives such as Console `.tgz` backups are refused, never unpacked. Refused files are listed
+  on the Health page and in `status.json`.
+- **Staleness:** if no new file arrives within `stale_after_hours` (default 26),
+  `dropfolder-stale` is raised once and the device shows as degraded.
+- **Permissions:** the systemd unit runs with `PrivateUsers=yes`, so only the `scalar` user
+  and group can be granted access. Let the backup account own the folder and give group
+  `scalar` read access through a setgid directory:
+  ```bash
+  sudo install -d -m 0755 /var/lib/scalar-drop
+  sudo install -d -m 2750 -o backup -g scalar /var/lib/scalar-drop/ns-gw-02
+  ```
+  For Docker, the folder is `docker-data/dropfolder/` (or `$SCALAR_DROPFOLDER_DIR`), mounted
+  read-only into the `scalar` container only; give group `10001` read access.
 
 ### Install on Ubuntu 24.04
 
@@ -182,6 +276,10 @@ Run each step from the repository folder, as a user with `sudo`.
    Give the printed commands to the NetScaler administrator. They create the read-only
    `sc_nitro` account (plus `sc_fim` if the device has `fim.enabled`) and a syslog action
    that sends to this server on TCP 514. On an HA pair, apply them on the primary only.
+   For a device with `config_source: ssh` they also create `sc_ssh`, an account whose command
+   policy allows only `show ns runningConfig`, `show ns ns.conf`, `show ns version` and `show
+   ns config`; with `nitro: false` they leave out `sc_nitro`. A `dropfolder` device needs
+   nothing on the appliance for its config.
 
 8. **Store and test the credentials.** When prompted, enter the password the NetScaler
    administrator set for the account. Passwords are never passed as arguments.
@@ -277,7 +375,7 @@ Run each step from the repository folder. On Docker Desktop, also read
    | `init` | One-time setup, as root: creates the volumes with the right owners, writes `docker-data/config/config.yaml` from the Docker example, generates the database passwords |
    | `db` | PostgreSQL 16, on an internal network with no published port. SCALAR's database role isn't a superuser |
    | `migrate` | One-time `scalar db init` |
-   | `scalar` | The monitoring daemon (uid 10001), and the only container with the vault, its key and `docker-data/export` |
+   | `scalar` | The monitoring daemon (uid 10001), and the only container with the vault, its key, `docker-data/export` and the read-only `docker-data/dropfolder` (`SCALAR_DROPFOLDER_DIR` moves it; see [drop folder](#collecting-nsconf-without-nitro)) |
    | `web` | The dashboard, published on the host's `127.0.0.1:8080` only (`SCALAR_WEB_PORT` changes the port) |
    | `rsyslog` | The syslog listener on TCP 514. It uses the host's network so files keep each NetScaler's real address |
 
@@ -621,7 +719,8 @@ that monitoring is healthy.
 | Config-change alerts | Poller, recoverable config alerts, snapshots, risk scoring, drift/tamper detection, audit-command candidates, and HA configuration divergence after a sync grace period |
 | Syslog pipeline | Live tailer, restart checkpoints, truncation detection, rule/session evaluation, silence alerts, daily zstd archives, hash-chain verification, PostgreSQL indexing, and durable notification retries |
 | File-integrity monitoring (NITRO) | Opt-in per device (`fim.enabled`): boot hooks, crontabs, SSH keys and httpd.conf on every probe; web roots, temp and crash directories every 5-15 min, over read-only `GET systemfile` with a separate `sc_fim` account. Built against the emulator; validate on your firmware first (docs/operations.md) |
-| SSH log pulls, SSH host sweeps, telemetry | Not included in this release. Active mode is rejected at startup; no SSH superuser account is needed |
+| Collection without NITRO | Per device `config_source: ssh` (read-only allowlisted show commands, pinned host key) or `dropfolder` (files from backup tooling, with staleness alerts), with `nitro: false`. See [Collecting ns.conf without NITRO](#collecting-nsconf-without-nitro). The `show ns ns.conf` and `show ns config` output formats are marked VERIFY |
+| SSH log pulls, SSH host sweeps, telemetry | Not included in this release. `mode: active` is rejected at startup; no SSH superuser account is needed |
 
 The rule pack's test lines follow the documented NetScaler log formats. Add sanitized real
 lines from your appliances as you collect them.
@@ -846,8 +945,9 @@ Back up PostgreSQL, state, configuration, and vault escrow; see [docs/operations
 
 ## Remaining Limitations
 
-- No SSH pulls, SSH host sweeps (processes, setuid files, content grep), telemetry thresholds,
-  or raw-event forwarding to SIEM. NITRO file-integrity monitoring is opt-in, and its command
+- No SSH log pulls, SSH host sweeps (processes, setuid files, content grep), telemetry
+  thresholds, or raw-event forwarding to SIEM. SSH is used only for read-only config
+  collection (`config_source: ssh`). NITRO file-integrity monitoring is opt-in, and its command
   policy and path coverage are marked VERIFY until the feasibility probe has run on 13.1 and 14.1.
 - Session and threshold correlation windows are in memory and restart with the daemon.
   Raw logs, pending findings, notification jobs, and input checkpoints are durable.
@@ -858,7 +958,7 @@ Back up PostgreSQL, state, configuration, and vault escrow; see [docs/operations
 - PostgreSQL uses indexed tables with retention deletion, not the roadmap's partitioned/COPY
   ingestion. Size disk for the actual estate and benchmark sustained throughput before broad rollout.
 - Root-only CLI vault bootstrap/rekey remains direct. Web administration uses the daemon's
-  bounded local control socket. SSH safety gates and active collection are not implemented.
+  bounded local control socket. Active collection (`mode: active`) is not implemented.
 
 ## Security model (short version)
 

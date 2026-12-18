@@ -21,6 +21,7 @@ from scalar.secrets.systemd_creds import (
 )
 from scalar.secrets.vault import Vault
 from scalar.transport.nitro import NitroClient, NitroTarget
+from scalar.transport.ssh import SshClient, SshTarget
 
 KeyLoader = Callable[[], bytes]
 
@@ -115,4 +116,22 @@ class Runtime:
             lambda: self.resolver.resolve(ref, device=d.name),
             on_auth_rejected=lambda: self.guard.record_rejection(d.name, ref),
             transport=self.nitro_transport(d) if self.nitro_transport else None,
+        )
+
+    def ssh_target(self, d: Device) -> SshTarget:
+        return SshTarget(
+            name=d.name,
+            host=d.nsip,
+            hostkey=d.ssh_hostkey or "",
+            port=d.ssh_port or self.cfg.defaults.ssh_port,
+        )
+
+    def ssh_client(self, d: Device) -> SshClient:
+        """A read-only SSH client for ``d`` (config_source: ssh) with its SSH account. A login
+        rejection locks out only that device and credential, as for NITRO."""
+        ref = CredentialRef.parse(self.cfg.ssh_ref(d))
+        return SshClient(
+            self.ssh_target(d),
+            lambda: self.resolver.resolve(ref, device=d.name),
+            on_auth_rejected=lambda: self.guard.record_rejection(d.name, ref),
         )

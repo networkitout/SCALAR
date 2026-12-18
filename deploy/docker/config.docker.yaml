@@ -18,6 +18,7 @@ paths:
   vault: /var/lib/scalar-vault/vault
   sealed_vault_key: /var/lib/scalar-key/scalar.vault-key
   control_socket: /run/scalar/control.sock
+  dropfolder: /var/lib/scalar-drop     # compose bind mount, read-only (config_source: dropfolder)
 
 web:
   host: 127.0.0.1

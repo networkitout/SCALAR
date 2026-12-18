@@ -66,8 +66,11 @@ class WebData:
         for device in self.cfg.devices:
             health = status.get("devices", {}).get(device.name, {})
             nitro = health.get("nitro", {})
+            # Config-collection health from the device's source; a daemon from before
+            # per-device sources reported it under "nitro".
+            config = health.get("config") or nitro
             feed = health.get("syslog", {})
-            reachable = bool(nitro.get("last_ok")) and not nitro.get("failures")
+            reachable = bool(config.get("last_ok")) and not config.get("failures")
             current = status["state"] not in {"stale", "not-running", "unavailable", "paused"}
             pair = self.cfg.pair_of(device.name)
             result.append(
@@ -77,7 +80,10 @@ class WebData:
                     "mode": str(device.mode),
                     "pair": pair.name if pair else None,
                     "state": "online" if reachable and current else "unmonitored",
-                    "pinned": device.spki_pinning and bool(device.spki_pin),
+                    "pinned": device.nitro and device.spki_pinning and bool(device.spki_pin),
+                    "source": {**device.source_summary(),
+                               "health": (health.get("source") or {}).get("health")},
+                    "config": config,
                     "nitro": nitro,
                     "syslog": feed,
                     "posture": health.get("exposure", {}).get("posture"),
@@ -158,8 +164,14 @@ class WebData:
             cfg = self.cfg.device(device["name"])
             device["exposure"] = status.get("devices", {}).get(device["name"], {}).get(
                 "exposure", {})
-            device["tls_verification"] = "SPKI" if cfg.spki_pinning and cfg.spki_pin else "CA"
+            device["tls_verification"] = ("NITRO off" if not cfg.nitro else
+                                          "SPKI" if cfg.spki_pinning and cfg.spki_pin else "CA")
             device["nitro_port"] = cfg.nitro_port or self.cfg.defaults.nitro_port
+            device["ssh_port"] = cfg.ssh_port or self.cfg.defaults.ssh_port
+            device["fim"] = status.get("devices", {}).get(device["name"], {}).get(
+                "fim", {"enabled": False})
+            if cfg.config_source == "dropfolder":
+                device["dropfolder_path"] = str(self.cfg.dropfolder_path(cfg))
             device["syslog_enabled"] = self.cfg.syslog.enabled
         try:
             database = {"available": True, **self.database.health_statistics()}

@@ -21,7 +21,9 @@ APPLIANCE_EGRESS_MARKER = "# Managed by scalar device allow-network.\n"
 
 
 def allow_appliance_network(cfg: Config, path: Path = APPLIANCE_EGRESS_DROPIN) -> list[str]:
-    hosts = [ipaddress.ip_address(device.nsip) for device in cfg.devices]
+    # A drop-folder device with NITRO off is never contacted.
+    hosts = [ipaddress.ip_address(device.nsip) for device in cfg.devices
+             if device.nitro or device.config_source != "dropfolder"]
     if any(isinstance(host, ipaddress.IPv6Address) and host.scope_id is not None for host in hosts):
         raise ValueError("scoped IPv6 addresses are not supported in the appliance allowlist")
     addresses = sorted({str(ipaddress.ip_network(host)) for host in hosts})
@@ -36,8 +38,8 @@ def allow_appliance_network(cfg: Config, path: Path = APPLIANCE_EGRESS_DROPIN) -
     return addresses
 
 def docker_egress_rules(cfg: Config, subnet: str) -> str:
-    """A shell script limiting SCALAR's Docker egress network to the appliances' NITRO ports
-    (plus lines an admin uncomments for SMTP/SIEM/webhooks).
+    """A shell script limiting SCALAR's Docker egress network to the appliances' NITRO and
+    (for config_source: ssh) SSH ports, plus lines an admin uncomments for SMTP/SIEM/webhooks.
 
     The rules live in their own chain, jumped to from the top of DOCKER-USER: Docker <= 27
     ends DOCKER-USER with ``-j RETURN``, so appended rules would never match. Re-running the
@@ -56,11 +58,16 @@ def docker_egress_rules(cfg: Config, subnet: str) -> str:
     seen: set[tuple[str, int]] = set()
     for device in cfg.devices:
         host = ipaddress.ip_address(device.nsip)
-        port = device.nitro_port or cfg.defaults.nitro_port
-        if host.version != 4 or (str(host), port) in seen:
-            continue
-        seen.add((str(host), port))
-        lines.append(f"iptables -A SCALAR-EGRESS -d {host}/32 -p tcp --dport {port} -j RETURN")
+        ports = []
+        if device.nitro:
+            ports.append(device.nitro_port or cfg.defaults.nitro_port)
+        if device.config_source == "ssh":
+            ports.append(device.ssh_port or cfg.defaults.ssh_port)
+        for port in ports:
+            if host.version != 4 or (str(host), port) in seen:
+                continue
+            seen.add((str(host), port))
+            lines.append(f"iptables -A SCALAR-EGRESS -d {host}/32 -p tcp --dport {port} -j RETURN")
     lines += [
         "# SMTP relay, SIEM and webhook destinations (fill in and uncomment):",
         "# iptables -A SCALAR-EGRESS -d 192.0.2.25/32 -p tcp --dport 25 -j RETURN",
@@ -171,6 +178,35 @@ save ns config
 """
 
 
+# Exactly the commands transport/ssh.py ALLOWED_COMMANDS may send, nothing else.
+SSH_POLICY_REGEX = r"^show\s+ns\s+(runningConfig|ns\.conf|version|config)\s*$"
+
+
+def ssh_snippet() -> str:
+    return f"""\
+# ---- scalar read-only SSH account (config_source: ssh) ------------------------------------
+# For appliances without NITRO. sc_ssh may run exactly: show ns runningConfig, show ns ns.conf,
+# show ns version and show ns config. No shell, no other show command, nothing that changes
+# anything. SCALAR also refuses any other command in code, pins the SSH host key and never
+# retries a rejected login.
+add system cmdPolicy scalar_ssh_ro ALLOW "{SSH_POLICY_REGEX}"
+add system user sc_ssh -externalAuth DISABLED -allowedManagementInterface CLI -timeout 900
+#   (the CLI prompts for the password; store the same value with: scalar cred set sc_ssh)
+bind system user sc_ssh scalar_ssh_ro 100
+# Pin the host key in config.yaml (ssh_hostkey). From a trusted network path, run
+#   ssh-keyscan -t ed25519 <NSIP>
+# and compare its fingerprint (ssh-keygen -lf) with the console's: shell ssh-keygen -lf
+# /nsconfig/ssh/ssh_host_ed25519_key.pub
+#
+# VERIFY on 13.1 and 14.1 before relying on this policy:
+#   - `show ns ns.conf` prints the saved configuration, and `show ns config` the
+#     "Last Config Changed/Saved Time" lines (scalar falls back to change hashing without them);
+#   - -allowedManagementInterface CLI admits SSH logins for this account;
+#   - that sc_ssh is refused: shell  and: show ns runningConfig -withDefaults
+save ns config
+"""
+
+
 def syslog_snippet(server_ip: str) -> str:
     return f"""\
 # ---- send audit/syslog to scalar (TCP, GMT, ISO-like dates) ----------------------------
@@ -189,7 +225,22 @@ def device_snippet(cfg: Config, d: Device, server_ip: str) -> str:
     head = f"# ===== {d.name} ({d.nsip}){' - HA pair ' + pair.name if pair else ''} =====\n"
     note = ("# HA: apply on the PRIMARY only; config sync copies it to the secondary.\n"
             if pair else "")
-    fim = (fim_snippet() if d.fim.enabled else
-           "# File-integrity monitoring is off for this device (set fim.enabled: true to print "
-           "the sc_fim account).\n")
-    return head + note + accounts_snippet() + "\n" + syslog_snippet(server_ip) + "\n" + fim
+    if not d.nitro:
+        fim = ("# File-integrity monitoring uses NITRO, which is off for this device.\n"
+               if d.fim.enabled else "")
+        nitro = "# NITRO is off for this device: no sc_nitro account is needed.\n"
+    else:
+        fim = (fim_snippet() if d.fim.enabled else
+               "# File-integrity monitoring is off for this device (set fim.enabled: true to "
+               "print the sc_fim account).\n")
+        nitro = accounts_snippet()
+    source = ""
+    if d.config_source == "ssh":
+        source = ssh_snippet() + "\n"
+    elif d.config_source == "dropfolder":
+        folder = cfg.dropfolder_path(d)
+        source = (f"# Configuration arrives in the drop folder {folder} from your backup "
+                  "tooling;\n# nothing is needed on the appliance for it. See README, "
+                  "\"Collecting ns.conf without NITRO\".\n\n")
+    return (head + note + nitro + ("\n" if nitro else "") + source + syslog_snippet(server_ip)
+            + "\n" + fim)
