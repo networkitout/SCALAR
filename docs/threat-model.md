@@ -4,7 +4,7 @@
 
 | Asset | Where | Why it matters |
 |---|---|---|
-| NetScaler credentials (`sc_nitro`, `sc_sweep`) | `/var/lib/scalar/vault` (AES-256-GCM) | `sc_sweep` is a superuser on every appliance |
+| NetScaler credentials (`sc_nitro`, `sc_ssh`, `sc_sweep`) | `/var/lib/scalar/vault` (AES-256-GCM) | `sc_sweep` is a superuser on every appliance; `sc_ssh` may run only four `show` commands |
 | Vault master key | `/etc/credstore.encrypted/scalar.vault-key` (systemd-creds, host key); Docker: `scalar_key` volume, unsealed (see below) | It decrypts the vault |
 | Escrow / backup files | Offline (operator's custody) | With the passphrase, they recover the vault on any host |
 | Config history | `/var/lib/scalar/configs` (raw, 0600) | Forensic record. Contains NetScaler-encrypted secrets and password hashes |
@@ -95,3 +95,15 @@ web/daemon split, but without systemd. These properties differ from the native i
 - **Per-account source restriction:** NetScaler has none, so management ACLs affect all
   administrators.
 - **Bitwarden provider:** deferred. Only the local vault exists in v1.
+
+## Collection without NITRO
+
+| Threat | Mitigation |
+|---|---|
+| A rogue host answers SSH on the NSIP and harvests `sc_ssh` | The host key must equal the pinned `ssh_hostkey`; a mismatch fails the handshake before authentication and raises a critical finding |
+| A code path sends a mutating CLI command over SSH | `transport/ssh.py` refuses any command outside an exact four-entry allowlist before a channel is opened; the `sc_ssh` command policy allows the same four commands |
+| Repeated SSH logins lock out the account | One authentication attempt per connection; a rejected credential is blocked by the lockout guard until rotated |
+| A drop-folder file is crafted to read other files or exhaust the daemon | Files are opened with `O_NOFOLLOW` relative to the folder; symlinks, hard links, non-regular, set-id and world-writable files are refused; size is capped; archives are refused, never unpacked; nothing is executed; the folder is mounted read-only |
+| An attacker stops the backup job so changes go unseen | `dropfolder-stale` fires when no new file arrives within `stale_after_hours`, and the device shows as degraded |
+| The drop folder is repointed at sensitive files from the web | `paths.dropfolder` and `dropfolder.path` are host-managed; the dashboard cannot change them unless `web.allow_sensitive_settings` is set in the file |
+

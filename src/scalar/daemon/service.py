@@ -28,11 +28,18 @@ from sqlalchemy.exc import InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from scalar.administration import Administration, appliance_failure
-from scalar.collect.config_poller import ConfigPoller
-from scalar.collect.features import detect_features
+from scalar.collect.config_poller import ConfigPoller, ConfigReader
+from scalar.collect.dropfolder import DropFolder, DropFolderCollector, DropFolderError
 from scalar.collect.fim import FimMonitor
+from scalar.collect.sources import (
+    NotCollectedYet,
+    config_reader,
+    describe,
+    firmware,
+    unavailable,
+)
 from scalar.collect.syslog_pipeline import SOURCE_CLASSES, FeedHealth, SyslogPipeline
-from scalar.config import Config, Device, DeviceMode, load_config
+from scalar.config import Config, ConfigSource, Device, DeviceMode, load_config
 from scalar.control import ControlError, ControlRequest, ControlServer
 from scalar.daemon import sdnotify
 from scalar.daemon.health import ResourceMonitor
@@ -51,7 +58,6 @@ from scalar.detect.findings import (
 )
 from scalar.detect.severity import Severity
 from scalar.notify.sinks import Router, Sink, build_sinks
-from scalar.parse.version import parse_version
 from scalar.redact import registry
 from scalar.runtime import Runtime
 from scalar.secrets.base import CredentialError
@@ -61,10 +67,20 @@ from scalar.store.database import Database, PendingDelivery, SinkBacklog
 from scalar.store.findings_log import FindingsLog
 from scalar.store.snapshots import FileSnapshotStore
 from scalar.transport.nitro import AuthRejected, NitroClient, NitroError
+from scalar.transport.ssh import (
+    HostKeyMismatch,
+    SshAuthRejected,
+    SshClient,
+    SshError,
+    parse_hostkey,
+)
 from scalar.transport.tls import PinMismatch
 
 log = logging.getLogger("scalar.daemon")
 UNREACHABLE_AFTER = 5  # consecutive failed polls before a health finding
+EXPOSURE_RETRY = 600  # seconds: re-assess a device still waiting for its first config
+# seconds: how soon a vault change stops the web serving config copies scrubbed without it
+VAULT_WATCH = 15
 AUDIT_FRESH_FOR = timedelta(minutes=2)  # older audit lines cannot attribute a config change
 SINK_FAILING_AFTER = timedelta(minutes=15)  # undelivered this long: the sink is failing
 SINK_CONCURRENCY = 2  # deliveries in flight per sink, so one sink cannot hold the others back
@@ -204,7 +220,8 @@ _SINK_DESTINATION = {"smtp": ("host", "port", "starttls", "sender", "recipients"
                      "siem": ("host", "port", "transport", "ca_bundle"),
                      "webhook": ("url",)}
 # Device settings that decide which appliance is polled and whose syslog is accepted.
-_DEVICE_TARGET = ("nsip", "nitro_port", "spki_pin", "spki_pinning", "ca_bundle", "syslog_sources")
+_DEVICE_TARGET = ("nsip", "nitro_port", "spki_pin", "spki_pinning", "ca_bundle", "syslog_sources",
+                  "config_source", "ssh_port", "ssh_hostkey", "dropfolder")
 
 
 def redirected_sinks(previous: Config, candidate: Config) -> dict[str, list[str]]:
@@ -257,12 +274,22 @@ def coverage_reductions(previous: Config, candidate: Config) -> list[str]:
                                  candidate.syslog.admin_networks)
     changes += _allowlist_change("admin user", previous.syslog.admin_users,
                                  candidate.syslog.admin_users)
-    if defaults := [key for key in ("nitro_port", "ca_bundle")
+    if defaults := [key for key in ("nitro_port", "ssh_port", "ca_bundle")
                     if getattr(previous.defaults, key) != getattr(candidate.defaults, key)]:
         changes.append(f"changed the device defaults ({', '.join(defaults)})")
+    old_drop, new_drop = previous.defaults.dropfolder, candidate.defaults.dropfolder
+    if new_drop.stale_after_hours > old_drop.stale_after_hours:
+        changes.append(f"raised the drop-folder staleness window from "
+                       f"{old_drop.stale_after_hours}h to {new_drop.stale_after_hours}h")
+    if candidate.defaults.ssh_interval > previous.defaults.ssh_interval:
+        changes.append(f"raised the SSH config interval from {previous.defaults.ssh_interval}s "
+                       f"to {candidate.defaults.ssh_interval}s")
     devices = {device.name: device for device in previous.devices}
     for device in candidate.devices:
         old_device = devices.get(device.name)
+        if old_device is not None and old_device.nitro and not device.nitro:
+            changes.append(f"turned NITRO off for {device.name} (no live feature detection, "
+                           "file-integrity monitoring or log pulls)")
         if old_device is not None and (fields := [key for key in _DEVICE_TARGET
                                                   if getattr(old_device, key)
                                                   != getattr(device, key)]):
@@ -353,7 +380,8 @@ class Service:
 
     def _configure(self) -> None:
         cfg = self.rt.cfg
-        self.store = FileSnapshotStore(cfg.paths.state_dir / "configs")
+        self.store = FileSnapshotStore(cfg.paths.state_dir / "configs",
+                                       scrubber=self.rt.config_scrubber)
         self.findings_log = FindingsLog(cfg.paths.state_dir / "findings.jsonl")
         self.rules = load_risk_rules()
         self.cve_data = load_cve_data()
@@ -363,9 +391,21 @@ class Service:
                              else build_sinks(cfg.notify, smtp_cred))
         self.health = {d.name: DeviceHealth() for d in cfg.devices}
         self.exposure_health = {d.name: DeviceHealth() for d in cfg.devices}
-        self.fim_health = {d.name: DeviceHealth() for d in cfg.devices if d.fim.enabled}
+        # FIM reads files over NITRO systemfile: a device with NITRO off has none.
+        self.fim_health = {d.name: DeviceHealth() for d in cfg.devices
+                           if d.fim.enabled and d.nitro}
         self.fim_monitors = {d.name: FimMonitor(d.name, self.store, cfg.defaults.fim)
-                             for d in cfg.devices if d.fim.enabled}
+                             for d in cfg.devices if d.fim.enabled and d.nitro}
+        drop = cfg.defaults.dropfolder
+        self.dropfolders = {d.name: DropFolderCollector(
+            d.name, DropFolder(cfg.dropfolder_path(d), max_bytes=drop.max_bytes,
+                               settle_seconds=drop.settle_seconds),
+            # No attribution: a file can arrive hours after the change, so the recent audit
+            # log says nothing about who made it (and an empty match would escalate).
+            ConfigPoller(d.name, self.store, self.rules),
+            timedelta(hours=cfg.dropfolder_stale_hours(d)))
+            for d in cfg.devices if d.config_source is ConfigSource.DROPFOLDER}
+        self._stale_dropfolders: set[str] = set()
         self.db = self.database or Database(cfg.database_url)
         if hasattr(self, "pipeline"):  # a reload: keep when ns.log last arrived
             self._remember_audit_feed(force=True)
@@ -375,6 +415,7 @@ class Service:
         self.sink_health = {sink.name: SinkHealth() for sink in self.router.sinks}
         self._sink_backlog_read = False  # failures before this (re)start: see check_sinks
         self.exposure_posture: dict[str, dict[str, object]] = {}
+        self._scrubbed_for: str | None = None  # vault state of the last complete scrub pass
 
     def _coverage_finding(self, action: str, changes: list[str]) -> Finding:
         actor = _ACTOR.get()
@@ -744,7 +785,8 @@ class Service:
                     await self.record(Finding(
                         f"syslog-silent|{device.name}", "syslog-silent", "Syslog feed is silent",
                         Severity.HIGH, "health", device.name,
-                        f"{device.name}: NITRO is reachable but no recent syslog was received",
+                        f"{device.name}: configuration collection is working but no recent "
+                        "syslog was received",
                         evidence={"last_received": feed.last_received.isoformat()
                                   if feed.last_received else None}))
                     self._quiet_feeds.add(device.name)
@@ -791,6 +833,14 @@ class Service:
                                 f"{len(summary['coverage_gaps'])} path(s)")
         unhealthy = unhealthy or any(health.failures or health.last_ok is None
                                      for health in self.fim_health.values())
+        for name, collector in self.dropfolders.items():
+            if collector.status.get("stale"):
+                unhealthy = True
+                warnings.append(f"{name}: no new file in the drop folder for more than "
+                                f"{collector.status['stale_after_hours']:g} hours")
+            for rejected in collector.status.get("rejected") or []:
+                warnings.append(f"{name}: drop-folder file {rejected['name']} refused: "
+                                f"{rejected['reason']}")
         resources = self._resources.snapshot(self.cfg.paths.state_dir, self.cfg.paths.log_dir)
         disk = resources["filesystems"].get("state", {})
         syslog = self.cfg.syslog.enabled
@@ -800,7 +850,7 @@ class Service:
             "paused": self.paused, "setup_error": self.setup_error,
                 "updated_at": now.isoformat(), "started_at": self.started_at.isoformat(),
                 "pid": os.getpid(), "warnings": warnings,
-                "devices": {name: {"nitro": asdict(health),
+                "devices": {name: {**self._source_status(name, health),
                                    "syslog": {**asdict(feed), "silent": name in self._quiet_feeds,
                                               "coverage": feed.coverage(),
                                               "source_coverage": source_coverage(feed),
@@ -808,9 +858,7 @@ class Service:
                                                                   if syslog else [])},
                                    "exposure": {**asdict(self.exposure_health[name]),
                                                 "posture": self.exposure_posture.get(name)},
-                                   "fim": ({"enabled": True, **asdict(self.fim_health[name]),
-                                            **fim[name]} if name in fim
-                                           else {"enabled": False})}
+                                   "fim": self._fim_status(name, fim)}
                             for name, health in self.health.items()
                             for feed in [feeds[name]]},
                 "advisory_data": {"data_version": self.cve_data.data_version.isoformat(),
@@ -825,6 +873,38 @@ class Service:
                 "disk_total_bytes": disk.get("total_bytes"), "resources": resources,
                 "archive_heads": {device.name: self.pipeline.archive.head(device.name)
                                   for device in self.cfg.devices}}
+
+    def _source_status(self, name: str, health: DeviceHealth) -> dict[str, object]:
+        """Config-collection health under ``config`` with the device's source. ``nitro`` keeps
+        its meaning for NITRO-sourced devices (config polling health); for other sources it
+        says whether NITRO is used at all."""
+        device = next((d for d in self.cfg.devices if d.name == name), None)
+        config: dict[str, object] = {**asdict(health)}
+        if device is None:
+            return {"nitro": asdict(health), "config": config}
+        if device.config_source is ConfigSource.DROPFOLDER and name in self.dropfolders:
+            config["dropfolder"] = dict(self.dropfolders[name].status) or {
+                "path": str(self.dropfolders[name].folder.path)}
+        stale = bool(name in self.dropfolders and self.dropfolders[name].status.get("stale"))
+        # A scan that works but finds no new file for too long is not healthy collection.
+        source = {**describe(device), "health": "failed" if health.failures else
+                  "stale" if stale else "ok" if health.last_ok else "not recorded"}
+        if device.config_source is ConfigSource.NITRO:
+            nitro: dict[str, object] = asdict(health)
+        elif device.nitro:
+            nitro = {"enabled": True, "used_for": ["firmware", "features", "fim", "log pulls"]}
+        else:
+            nitro = {"enabled": False, "reason": unavailable(device, "NITRO collection")}
+        return {"source": source, "config": config, "nitro": nitro}
+
+    def _fim_status(self, name: str, fim: dict[str, dict[str, Any]]) -> dict[str, object]:
+        if name in fim:
+            return {"enabled": True, **asdict(self.fim_health[name]), **fim[name]}
+        device = next((d for d in self.cfg.devices if d.name == name), None)
+        if device is not None and device.fim.enabled and not device.nitro:
+            return {"enabled": False, "available": False,
+                    "reason": unavailable(device, "File-integrity monitoring")}
+        return {"enabled": False}
 
     async def status_loop(self) -> None:
         while not self._stop.is_set():
@@ -893,17 +973,35 @@ class Service:
         """ConfigPoller's AttributionSource. The poller asks only while config_audit_status
         reports the audit feed available."""
         now = datetime.now(UTC)
-        return self.db.audit_since(device, max(since, now - timedelta(minutes=5)))
+        window = timedelta(minutes=5)
+        configured = next((d for d in self.cfg.devices if d.name == device), None)
+        if configured is not None and configured.config_source is ConfigSource.SSH:
+            # A change can be up to one SSH interval old when the poll sees it.
+            window = max(window, timedelta(seconds=self.cfg.defaults.ssh_interval + 120))
+        return self.db.audit_since(device, max(since, now - window))
 
-    async def config_audit_status(self, device: str, client: NitroClient
+    async def config_audit_status(self, device: str, client: ConfigReader | None
                                   ) -> tuple[AuditStatus | None, datetime | None]:
         """ConfigPoller's AuditStatusSource: audit_status, except that an unavailable feed on
-        an HA secondary is not escalated, since HA-synced changes carry no audit trail there."""
+        an HA secondary is not escalated, since HA-synced changes carry no audit trail there.
+        The HA role is read over NITRO: the poll's own client, or for an SSH-sourced device
+        with NITRO on a short read-only session. Without NITRO the node counts as primary."""
         status, since = self.audit_status(device)
-        if (status is AuditStatus.UNAVAILABLE and self.cfg.pair_of(device)
-                and await self._ha_secondary(device, client)):
-            return None, None
-        return status, since
+        if status is not AuditStatus.UNAVAILABLE or not self.cfg.pair_of(device):
+            return status, since
+        if isinstance(client, NitroClient):
+            secondary = await self._ha_secondary(device, client)
+        else:
+            configured = next((d for d in self.cfg.devices if d.name == device), None)
+            secondary = False
+            if configured is not None and configured.nitro:
+                try:
+                    async with self.rt.nitro_client(configured) as nitro:
+                        secondary = await self._ha_secondary(device, nitro)
+                except Exception as exc:  # noqa: BLE001 - e.g. no TLS pin: treat as primary
+                    log.info("%s: HA role unknown (%s); treating the node as primary", device,
+                             type(exc).__name__)
+        return (None, None) if secondary else (status, since)
 
     async def _ha_secondary(self, device: str, client: NitroClient) -> bool:
         """Whether NITRO (read-only `show ha node`) reports this node as the HA secondary.
@@ -964,28 +1062,35 @@ class Service:
         return not self._stop.is_set()
 
     async def config_loop(self, d: Device) -> None:
+        if d.config_source is ConfigSource.DROPFOLDER:
+            await self.dropfolder_loop(d)
+            return
         poller = ConfigPoller(d.name, self.store, self.rules,
                               full_refresh=timedelta(seconds=self.cfg.defaults.intervals
                                                      .config_full),
                               attribution=self.attribution,
                               audit_status=self.config_audit_status)
-        interval = self.cfg.defaults.intervals.config_probe
+        interval = (self.cfg.defaults.ssh_interval if d.config_source is ConfigSource.SSH
+                    else self.cfg.defaults.intervals.config_probe)
         await self._sleep(random.uniform(0, min(interval, 30)))  # noqa: S311 - jitter only
-        # One long-lived NITRO session per device: logging in on every poll would flood the
-        # audit log. The client re-logs in by itself when the session expires.
-        client: NitroClient | None = None
+        # One long-lived NITRO session (or SSH connection) per device: logging in on every
+        # poll would flood the audit log. The client re-logs in (reconnects) by itself.
+        client: NitroClient | SshClient | None = None
         try:
             while not self._stop.is_set():
                 try:
                     async with self.rt.device_lock(d.name):
                         if self.paused:
+                            self.rt.live_ssh.pop(d.name, None)
                             await _close_quietly(client)
                             client = None
                         else:
                             self.health[d.name].attempts += 1
                             self.health[d.name].last_attempt = datetime.now(UTC)
                             if client is None:
-                                client = self.rt.nitro_client(d)
+                                client = config_reader(self.rt, d)
+                                if isinstance(client, SshClient):
+                                    self.rt.live_ssh[d.name] = client
                             for f in await poller.tick(client):
                                 await self.emit(f)
                             await asyncio.to_thread(poller.acknowledge)
@@ -995,13 +1100,61 @@ class Service:
                     # pending and re-emits them on the next tick.
                     self._database_failed(exc)
                 except Exception as exc:  # noqa: BLE001 - classified below; loop must survive
+                    # Unpublish before closing: this runs outside the device lock, and another
+                    # check must not pick up (and reconnect) a client that nobody owns.
+                    self.rt.live_ssh.pop(d.name, None)
                     await _close_quietly(client)
                     client = None
                     await self._handle_poll_error(d, exc)
                 if not await self._sleep(interval):
                     break
         finally:
+            self.rt.live_ssh.pop(d.name, None)
             await _close_quietly(client)
+
+    async def dropfolder_loop(self, d: Device) -> None:
+        """Ingest new ns.conf files from the device's drop folder (collect/dropfolder.py) and
+        report when none has arrived within the staleness window."""
+        collector = self.dropfolders[d.name]
+        interval = self.cfg.defaults.intervals.config_probe
+        await self._sleep(random.uniform(0, min(interval, 30)))  # noqa: S311 - jitter only
+        while not self._stop.is_set():
+            try:
+                async with self.rt.device_lock(d.name):
+                    if not self.paused:
+                        health = self.health[d.name]
+                        health.attempts += 1
+                        health.last_attempt = datetime.now(UTC)
+                        while await collector.collect(self.emit) and collector.status.get(
+                                "backlog") and not self._stop.is_set():
+                            pass  # a backlog drains batch by batch
+                        self._ok(d)
+                        await self._check_dropfolder_stale(d, collector)
+            except (OperationalError, InterfaceError, PoolTimeoutError) as exc:
+                self._database_failed(exc)  # findings stay pending in the poller state
+            except Exception as exc:  # noqa: BLE001 - classified below; loop must survive
+                await self._handle_poll_error(d, exc)
+            if not await self._sleep(interval):
+                break
+
+    async def _check_dropfolder_stale(self, d: Device, collector: DropFolderCollector) -> None:
+        if not collector.status.get("stale"):
+            self._stale_dropfolders.discard(d.name)
+            return
+        if d.name in self._stale_dropfolders:
+            return
+        self._stale_dropfolders.add(d.name)
+        hours = collector.status["stale_after_hours"]
+        last = collector.status.get("last_ingest")
+        await self.record(Finding(
+            f"dropfolder-stale|{d.name}|{last or 'never'}", "dropfolder-stale",
+            "No new configuration file in the drop folder", Severity.MEDIUM, "health", d.name,
+            f"{d.name}: no new ns.conf arrived in {collector.status['path']} for more than "
+            f"{hours:g} hours (last ingested: {last or 'never'}). Check the backup job; "
+            "configuration changes are not being seen.",
+            evidence={"path": collector.status["path"], "last_ingest": last,
+                      "last_file": collector.status.get("last_file"),
+                      "stale_after_hours": hours}))
 
     async def fim_loop(self, d: Device) -> None:
         """File-integrity monitoring (collect/fim.py) for one opted-in device: Tier A on every
@@ -1087,14 +1240,20 @@ class Service:
 
     async def _handle_poll_error(self, d: Device, exc: Exception) -> None:
         self.health[d.name].error_type = type(exc).__name__
-        if isinstance(exc, CredentialBlocked | AuthRejected):
+        if isinstance(exc, CredentialBlocked | AuthRejected | SshAuthRejected):
             await self._fail(d, str(exc), severity=Severity.HIGH, now=True)
         elif isinstance(exc, PinMismatch):
             await self._fail(d, f"TLS key changed: {exc}", severity=Severity.CRITICAL,
                              now=True)
+        elif isinstance(exc, HostKeyMismatch):
+            await self._fail(d, f"SSH host key changed: {exc}", severity=Severity.CRITICAL,
+                             now=True)
+        elif isinstance(exc, DropFolderError):
+            await self._fail(d, f"Drop folder unusable: {exc}", severity=Severity.HIGH,
+                             now=True)
         elif isinstance(exc, httpx.TransportError):
             await self._fail(d, f"{type(exc).__name__}: {appliance_failure(exc)}")
-        elif isinstance(exc, NitroError | OSError | CredentialError | TimeoutError):
+        elif isinstance(exc, NitroError | SshError | OSError | CredentialError | TimeoutError):
             await self._fail(d, f"{type(exc).__name__}: {exc}")
         else:
             log.error("%s: unexpected error in config loop", d.name, exc_info=exc)
@@ -1131,13 +1290,22 @@ class Service:
                           "last_ok": h.last_ok.isoformat() if h.last_ok else None}))
 
     async def exposure_loop(self) -> None:
+        """Assess every device daily. A device still waiting for its first collected config
+        (drop folder, or SSH feature gates) is retried every EXPOSURE_RETRY until it has one."""
         await self._sleep(60)
+        awaiting: set[str] = set()
+        next_full = datetime.now(UTC)
         while not self._stop.is_set():
-            # Once per run (daily); the outbox repeats it at most every 6 hours.
-            stale = None if self.paused else from_stale_cve_data(self.cve_data)
-            if stale is not None:
-                await self.record(stale)
+            full = datetime.now(UTC) >= next_full
+            if full:
+                next_full = datetime.now(UTC) + timedelta(days=1)
+                # Once per run (daily); the outbox repeats it at most every 6 hours.
+                stale = None if self.paused else from_stale_cve_data(self.cve_data)
+                if stale is not None:
+                    await self.record(stale)
             for d in self.cfg.devices:
+                if not full and d.name not in awaiting:
+                    continue
                 health = self.exposure_health[d.name]
                 try:
                     async with self.rt.device_lock(d.name):
@@ -1145,21 +1313,28 @@ class Service:
                             continue
                         health.attempts += 1
                         health.last_attempt = datetime.now(UTC)
-                        async with self.rt.nitro_client(d) as c:
-                            v = parse_version(await c.version_string(), d.firmware_variant)
-                            report = assess(d.name, v, await detect_features(c), self.cve_data)
+                        found = await firmware(self.rt, self.store, d)
+                        (awaiting.discard if found.complete else awaiting.add)(d.name)
+                        report = assess(d.name, found.version, found.features, self.cve_data)
+                        if found.features_source == "config":
+                            report.warnings.append(
+                                "Feature gates were read from the collected configuration "
+                                f"({found.version_source} firmware); NITRO is off")
                         due, lifecycle = await self._lifecycle_due(report)
                         for f in exposure_findings(report, lifecycle=due):
                             await self.record(f)
                         await asyncio.to_thread(self.store.set_state,
                                                 f"_exposure-{d.name}", lifecycle)
                         health.last_ok = datetime.now(UTC)
-                        self.exposure_posture[d.name] = exposure_posture(report, health.last_ok)
+                        self.exposure_posture[d.name] = {
+                            **exposure_posture(report, health.last_ok),
+                            "version_source": found.version_source,
+                            "features_source": found.features_source}
                         health.successes += 1
                         health.failures = 0
                         health.last_error = ""
                         health.error_type = ""
-                except (NitroError, OSError, CredentialError, ValueError,
+                except (NitroError, SshError, OSError, CredentialError, ValueError,
                     httpx.TransportError, SQLAlchemyError) as exc:
                     health.failures += 1
                     health.total_failures += 1
@@ -1170,7 +1345,10 @@ class Service:
                                          _error_text(exc) if isinstance(exc, SQLAlchemyError)
                                          else registry.scrub(str(exc)))
                     log.info("%s: exposure check skipped: %s", d.name, exc)
-            if not await self._sleep(24 * 3600):
+                    (awaiting.add if isinstance(exc, NotCollectedYet) else awaiting.discard)(
+                        d.name)
+            wait = (next_full - datetime.now(UTC)).total_seconds()
+            if not await self._sleep(min(wait, EXPOSURE_RETRY) if awaiting else wait):
                 break
 
     async def _lifecycle_due(self, report: ExposureReport) -> tuple[bool, dict[str, Any]]:
@@ -1187,6 +1365,7 @@ class Service:
         last_retention: datetime | None = None
         while not self._stop.is_set():
             now = datetime.now(UTC)
+            await self.scrub_snapshots()
             if last_retention is None or last_retention.date() != now.date():
                 try:
                     await asyncio.to_thread(self.db.prune, self.cfg.retention.events_days,
@@ -1212,6 +1391,33 @@ class Service:
                 last_digest = now
             if not await self._sleep(600):
                 break
+
+    async def vault_watch_loop(self) -> None:
+        """When the vault changes (a credential added or rotated), switch the web to copies
+        scrubbed with it at once: older copies are withheld (503) until rewritten."""
+        while await self._sleep(VAULT_WATCH):
+            try:
+                current = await asyncio.to_thread(self.rt.provider.state)
+            except OSError:
+                continue  # no vault yet; scrub_snapshots() reports vault errors
+            # Compared with the state of the last complete pass, not the published marker: a
+            # capture recorded after the change publishes the new state for its own copy, and
+            # every older snapshot still needs rewriting.
+            if current != self._scrubbed_for:
+                await self.scrub_snapshots()
+
+    async def scrub_snapshots(self) -> None:
+        """Give every config snapshot its vault-scrubbed copy, the only form the web service
+        serves; all are rewritten after the vault changes (a new secret to remove)."""
+        try:
+            vault_state = await asyncio.to_thread(self.rt.provider.register_all)
+            written = await asyncio.to_thread(self.store.scrub_all, vault_state)
+        except (CredentialError, OSError, ValueError) as exc:
+            log.error("config snapshots not scrubbed for the web: %s", _error_text(exc))
+            return
+        self._scrubbed_for = vault_state
+        if written:
+            log.info("wrote %d scrubbed config snapshot(s) for the web", written)
 
     def digest(self, now: datetime) -> Finding:
         since = now - timedelta(days=1)
@@ -1253,9 +1459,13 @@ class Service:
                 parts.append("SYSLOG BATCHES QUARANTINED: " + ", ".join(
                     f"{name} ({count})" for name, count in quarantined.items()))
             if not stale:
-                parts.append(f"NITRO polling OK for all {len(self.health)} device(s)"
-                             if missing or quarantined else
+                parts.append(f"Configuration collection OK for all {len(self.health)} "
+                             "device(s)" if missing or quarantined else
                              f"All {len(self.health)} device(s) polled OK")
+        drop_stale = sorted(name for name, collector in self.dropfolders.items()
+                            if collector.status.get("stale"))
+        if drop_stale:
+            parts.append(f"DROP FOLDER STALE: {', '.join(drop_stale)}")
         if fim_stale:
             parts.append(f"FILE INTEGRITY NOT CHECKED: {', '.join(fim_stale)}")
         if fim_gaps:
@@ -1264,7 +1474,7 @@ class Service:
         if failing:
             parts.append(f"NOTIFICATION SINK FAILING: {', '.join(failing)}")
         attention = bool(stale or missing or quarantined or failing or not counted
-                         or fim_stale or fim_gaps)
+                         or fim_stale or fim_gaps or drop_stale)
         return Finding(dedup_key=f"digest|{now.date()}", rule_id="daily-digest",
                        title="scalar daily digest",
                        severity=Severity.MEDIUM if attention else Severity.INFO,
@@ -1278,6 +1488,7 @@ class Service:
                                  "quarantined_batches": quarantined, "line_errors": line_errors,
                                  "failing_sinks": failing,
                                  "fim_unchecked": fim_stale, "fim_coverage_gaps": fim_gaps,
+                                 "dropfolder_stale": drop_stale,
                                  "archive_heads": {
                                      device.name: self.pipeline.archive.head(device.name)
                                      for device in self.cfg.devices}})
@@ -1296,12 +1507,20 @@ class Service:
 
     async def _readiness(self) -> None:
         if any(device.mode is DeviceMode.ACTIVE for device in self.cfg.devices):
-            raise ValueError("SSH collection is not available in this release; use mode: observe")
+            raise ValueError("mode: active (SSH log pulls and host sweeps) is not available in "
+                             "this release; use mode: observe (config_source: ssh collects "
+                             "ns.conf over read-only SSH)")
         if self.cfg.notify.siem and self.cfg.notify.siem.forward_events:
             raise ValueError("SIEM raw-event forwarding is not available; "
                              "use forward_events: false")
+        for device in self.cfg.devices:
+            if device.config_source is ConfigSource.SSH:
+                self.rt.ssh_target(device)
+                parse_hostkey(device.ssh_hostkey or "")
         if self.rt.nitro_transport is None:
             for device in self.cfg.devices:
+                if not device.nitro:
+                    continue
                 target = self.rt.nitro_target(device)
                 if not target.spki_pinning or not target.spki_pin:
                     continue
@@ -1354,9 +1573,10 @@ class Service:
                               for device in self.cfg.devices]
                     tasks += [asyncio.create_task(self.fim_loop(device),
                                                  name=f"fim:{device.name}")
-                              for device in self.cfg.devices if device.fim.enabled]
+                              for device in self.cfg.devices if device.name in self.fim_monitors]
                     tasks += [asyncio.create_task(self.exposure_loop(), name="exposure"),
                               asyncio.create_task(self.housekeeping_loop(), name="housekeeping"),
+                              asyncio.create_task(self.vault_watch_loop(), name="vault-watch"),
                               asyncio.create_task(self.notification_loop(), name="notifications")]
                     if self.cfg.syslog.enabled:
                         tasks.append(asyncio.create_task(self.syslog_loop(), name="syslog"))
@@ -1413,7 +1633,7 @@ class Service:
             await asyncio.to_thread(self.db.close)
 
 
-async def _close_quietly(client: NitroClient | None) -> None:
+async def _close_quietly(client: NitroClient | SshClient | None) -> None:
     if client is not None:
         with contextlib.suppress(Exception):
             await client.aclose()

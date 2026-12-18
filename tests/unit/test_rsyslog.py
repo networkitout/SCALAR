@@ -3,7 +3,7 @@ from pathlib import Path
 from scalar.config import load_config
 from scalar.rsyslog import nftables_conf, rsyslog_conf, syslog_sources
 
-EXAMPLE = Path(__file__).parents[2] / "deploy" / "config.example.yaml"
+EXAMPLE = Path(__file__).parents[2] / "tests" / "fixtures" / "config.sample.yaml"
 
 
 def test_rsyslog_routes_only_inventory_sources_by_sender_ip() -> None:

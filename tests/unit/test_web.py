@@ -454,7 +454,7 @@ def test_csrf_origin_and_logout_revocation(web) -> None:  # type: ignore[no-unty
 
 def test_configuration_redaction_and_destination_secrets(web) -> None:  # type: ignore[no-untyped-def]
     client, cfg, _database = web
-    store = FileSnapshotStore(cfg.paths.state_dir / "configs")
+    store = daemon_store(cfg)
     store.put("gateway", "running", "add system user admin super-secret-password\n")
     sign_in(client)
     response = client.get("/api/configurations/gateway?index=0")
@@ -466,7 +466,7 @@ def test_configuration_redaction_and_destination_secrets(web) -> None:  # type: 
 
 def test_configuration_unified_diff_and_selected_baseline(web) -> None:  # type: ignore[no-untyped-def]
     client, cfg, _database = web
-    store = FileSnapshotStore(cfg.paths.state_dir / "configs")
+    store = daemon_store(cfg)
     for name in ("original", "middle", "latest"):
         store.put("gateway", "running", f"set ns hostName {name}\nadd system user admin secret-{name}\n")
     sign_in(client)
@@ -757,7 +757,7 @@ def test_admin_api_enforces_roles_before_daemon_call(web, role: str, action: str
     calls = []
 
     class Control:
-        async def call(self, actor, action, parameters=None):  # type: ignore[no-untyped-def]
+        async def call(self, actor, action, parameters=None, *, token=None):  # type: ignore[no-untyped-def]
             calls.append((actor, action))
             return {"ok": True}
 
@@ -917,3 +917,14 @@ def test_container_forwarded_ips_trust_egress_gateway(monkeypatch: pytest.Monkey
     assert container_forwarded_ips() == "127.0.0.1,::1,172.31.99.1"
     monkeypatch.delenv("SCALAR_EGRESS_SUBNET")
     assert container_forwarded_ips() == "127.0.0.1,::1,172.31.250.1"
+
+
+def daemon_store(cfg: Config) -> FileSnapshotStore:
+    """A snapshot store as the daemon writes it: each snapshot with its scrubbed copy."""
+    from scalar.parse.nsconf import redact_config
+    from scalar.redact import registry
+
+    return FileSnapshotStore(cfg.paths.state_dir / "configs",
+                             scrubber=lambda text: (registry.scrub(redact_config(text)),
+                                                     "test-vault"))
+

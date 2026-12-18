@@ -147,6 +147,42 @@ def iter_commands(text: str) -> Iterator[Command]:
             yield cmd
 
 
+_SNIFF_LINES = 20
+
+
+def looks_like_nsconf(text: str) -> bool:
+    """A ``#NS<release> Build`` header near the top, or at least one CLI command."""
+    lines = [line.strip() for line in text.splitlines()[:_SNIFF_LINES * 10]]
+    lines = [line for line in lines if line]
+    if not lines:
+        return False
+    if any(line.startswith("#NS") for line in lines[:_SNIFF_LINES]):
+        return True
+    return any(line.split(None, 1)[0].lower() in VERBS for line in lines
+               if not line.startswith("#"))
+
+
+def check_config(text: str) -> None:
+    """Raise ValueError unless ``text`` is a whole, parseable ns.conf in UTF-8. Untrusted
+    copies (drop-folder files, SSH output) are checked before they are stored. The messages
+    name a line number but never echo the text: it may hold a secret."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:  # bytes decoded with surrogateescape
+        bad = text.count("\n", 0, exc.start) + 1
+        raise ValueError(f"not UTF-8: line {bad} has bytes that are not valid UTF-8 "
+                         "(export or convert the config as UTF-8)") from None
+    if not looks_like_nsconf(text):
+        raise ValueError("does not look like an ns.conf (no '#NS' header or CLI commands)")
+    for number, line in enumerate(text.splitlines(), 1):
+        try:
+            parse_command(line)
+        except NsConfParseError:
+            # A truncated copy often ends inside a quoted string.
+            raise ValueError(f"malformed ns.conf: line {number} cannot be parsed "
+                             "(truncated copy?)") from None
+
+
 # ---- redaction ----------------------------------------------------------------------------
 
 SENSITIVE_OPTIONS = frozenset(s.lower() for s in {

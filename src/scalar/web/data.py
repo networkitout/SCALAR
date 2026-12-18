@@ -14,7 +14,6 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from scalar.config import Config
 from scalar.detect.severity import Severity
-from scalar.parse.nsconf import redact_config
 from scalar.redact import registry
 from scalar.store.database import Database, events, findings, outbox
 from scalar.store.snapshots import FileSnapshotStore
@@ -66,8 +65,12 @@ class WebData:
         for device in self.cfg.devices:
             health = status.get("devices", {}).get(device.name, {})
             nitro = health.get("nitro", {})
+            # Config-collection health from the device's source; a daemon from before
+            # per-device sources reported it under "nitro".
+            config = health.get("config") or nitro
             feed = health.get("syslog", {})
-            reachable = bool(nitro.get("last_ok")) and not nitro.get("failures")
+            reachable = bool(config.get("last_ok")) and not config.get("failures")
+            stale = (health.get("source") or {}).get("health") == "stale"
             current = status["state"] not in {"stale", "not-running", "unavailable", "paused"}
             pair = self.cfg.pair_of(device.name)
             result.append(
@@ -76,8 +79,12 @@ class WebData:
                     "address": device.nsip,
                     "mode": str(device.mode),
                     "pair": pair.name if pair else None,
-                    "state": "online" if reachable and current else "unmonitored",
-                    "pinned": device.spki_pinning and bool(device.spki_pin),
+                    "state": ("stale" if stale and current else
+                              "online" if reachable and current else "unmonitored"),
+                    "pinned": device.nitro and device.spki_pinning and bool(device.spki_pin),
+                    "source": {**device.source_summary(),
+                               "health": (health.get("source") or {}).get("health")},
+                    "config": config,
                     "nitro": nitro,
                     "syslog": feed,
                     "posture": health.get("exposure", {}).get("posture"),
@@ -158,8 +165,14 @@ class WebData:
             cfg = self.cfg.device(device["name"])
             device["exposure"] = status.get("devices", {}).get(device["name"], {}).get(
                 "exposure", {})
-            device["tls_verification"] = "SPKI" if cfg.spki_pinning and cfg.spki_pin else "CA"
+            device["tls_verification"] = ("NITRO off" if not cfg.nitro else
+                                          "SPKI" if cfg.spki_pinning and cfg.spki_pin else "CA")
             device["nitro_port"] = cfg.nitro_port or self.cfg.defaults.nitro_port
+            device["ssh_port"] = cfg.ssh_port or self.cfg.defaults.ssh_port
+            device["fim"] = status.get("devices", {}).get(device["name"], {}).get(
+                "fim", {"enabled": False})
+            if cfg.config_source == "dropfolder":
+                device["dropfolder_path"] = str(self.cfg.dropfolder_path(cfg))
             device["syslog_enabled"] = self.cfg.syslog.enabled
         try:
             database = {"available": True, **self.database.health_statistics()}
@@ -236,13 +249,12 @@ class WebData:
         if index is not None:
             if not 0 <= index < len(history):
                 raise KeyError("snapshot not found")
-            text = store.content(history[index].sha256)
-            result["content"] = registry.scrub(redact_config(text))
+            result["content"] = _scrubbed(store, history[index].sha256)
             baseline = compare_index if compare_index is not None else index - 1
             if baseline >= 0:
                 if baseline >= len(history):
                     raise KeyError("comparison snapshot not found")
-                previous = registry.scrub(redact_config(store.content(history[baseline].sha256)))
+                previous = _scrubbed(store, history[baseline].sha256)
                 result["comparison"] = {"index": baseline, "at": history[baseline].at.isoformat()}
             else:
                 previous = ""
@@ -295,3 +307,17 @@ class WebData:
                     }
                 )
         return {"sinks": result, "digest_hour": self.cfg.notify.daily_digest_hour_utc}
+
+
+class SnapshotNotScrubbed(ValueError):
+    """The daemon has not yet written the vault-scrubbed copy of a snapshot."""
+
+
+def _scrubbed(store: FileSnapshotStore, sha256: str) -> str:
+    """The daemon's redacted, vault-scrubbed copy. This process never holds vault secrets,
+    so raw snapshot text is never served from here, even redacted."""
+    text = store.scrubbed(sha256)
+    if text is None:
+        raise SnapshotNotScrubbed("this snapshot has not been prepared by the daemon yet")
+    return registry.scrub(text)
+

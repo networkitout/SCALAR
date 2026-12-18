@@ -13,6 +13,11 @@ Each tick:
    * running != saved                -> config-drift (unsaved changes), once per drift state
 The first tick only records a baseline. Running/saved changes carry their attribution and the
 audit feed's status (from_config_diff), looked up only when such a change is found.
+
+Any ConfigReader works for tick(): NITRO (transport/nitro.py) or read-only SSH
+(transport/ssh.py). Sources that deliver one file at a time (the drop folder,
+collect/dropfolder.py) use ingest() instead: change, risk and forensic findings for that kind,
+but no drift or tamper check, which need a paired capture and the appliance's save state.
 """
 
 from __future__ import annotations
@@ -23,7 +28,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Protocol
 
 from scalar.detect.config_diff import ConfigDiff, diff_lines
 from scalar.detect.config_forensics import analyze_config
@@ -39,16 +44,25 @@ from scalar.detect.findings import (
 from scalar.detect.severity import Severity
 from scalar.parse.nsconf import config_lines
 from scalar.store.snapshots import Snapshot, SnapshotStore
-from scalar.transport.nitro import NitroClient
 
 log = logging.getLogger(__name__)
+
+MARKER_KEYS = ("lastconfigchangedtime", "lastconfigsavetime", "configchanged")
+
+class ConfigReader(Protocol):
+    """A live source of a device's configuration (NitroClient, SshClient)."""
+
+    async def config_state(self) -> dict[str, Any]: ...
+    async def running_config(self) -> str: ...
+    async def saved_config(self) -> str: ...
+
 
 # (device, since) -> "user@ip: command" strings from the audit log, or None when the log
 # pipeline isn't available (then changes are not escalated as unattributed).
 AttributionSource = Callable[[str, datetime], list[str] | None]
-# (device, client) -> the audit feed's status for this device and when its audit log last
-# arrived, or (None, None) when unknown (no escalation). See from_config_diff.
-AuditStatusSource = Callable[[str, NitroClient],
+# (device, reader or None) -> the audit feed's status for this device and when its audit log
+# last arrived, or (None, None) when unknown (no escalation). See from_config_diff.
+AuditStatusSource = Callable[[str, ConfigReader | None],
                              Awaitable[tuple[AuditStatus | None, datetime | None]]]
 
 
@@ -59,6 +73,17 @@ class _Audit:
     attribution: list[str] | None = None
     status: AuditStatus | None = None
     unavailable_since: datetime | None = None
+
+
+def _header(text: str) -> str:
+    """The "#NS<release> Build <build>" line of a config, or ""."""
+    for line in text.splitlines()[:20]:
+        line = line.strip()
+        if line.startswith("#NS"):
+            return line[:120]
+        if line and not line.startswith("#"):
+            break
+    return ""
 
 
 def _norm(text: str) -> tuple[list[str], str]:
@@ -76,7 +101,7 @@ class ConfigPoller:
     # With an audit_status source, attribution is looked up only while the feed is available.
     audit_status: AuditStatusSource | None = None
 
-    async def tick(self, client: NitroClient, now: datetime | None = None) -> list[Finding]:
+    async def tick(self, client: ConfigReader, now: datetime | None = None) -> list[Finding]:
         now = now or datetime.now(UTC)
         state = self.store.get_state(self.device)
         if state.get("pending_findings"):
@@ -84,22 +109,94 @@ class ConfigPoller:
         inflight = state.get("inflight")
         if inflight is None:
             probe = await client.config_state()
-            marker = {key: str(probe.get(key)) for key in
-                      ("lastconfigchangedtime", "lastconfigsavetime", "configchanged")}
+            marker = {key: str(probe.get(key)) for key in MARKER_KEYS}
+            marker.update({key: str(value) for key, value in probe.items()
+                           if key not in MARKER_KEYS and key.startswith("probe_")})
             last_full = state.get("last_full")
             due = last_full is None or now - datetime.fromisoformat(last_full) >= self.full_refresh
             if not due and marker == state.get("marker"):
                 return []
-            inflight = {"running": await client.running_config(),
-                        "saved": await client.saved_config(), "marker": marker,
-                        "at": now.isoformat(), "previous": {}}
-            for kind in ("running", "saved"):
-                previous = self.store.latest(self.device, kind)
-                inflight["previous"][kind] = ({"sha256": previous.sha256,
-                                                "at": previous.at.isoformat(),
-                                                "meta": previous.meta} if previous else None)
+            inflight = self._inflight(await client.running_config(),
+                                      await client.saved_config(), marker, now)
             state["inflight"] = inflight
             self.store.set_state(self.device, state)
+        return await self._complete(state, inflight, client)
+
+    async def ingest(self, kind: str, text: str, meta: dict[str, str],
+                     now: datetime | None = None, *, baseline_folder: str | None = None,
+                     skip: list[str] | None = None) -> list[Finding]:
+        """Record one config of one kind delivered as a file. ``meta["file"]`` (a key for
+        the file) is remembered in the same state write that stores the findings, so a file is
+        never ingested twice; until acknowledge(), the findings are returned again instead.
+
+        With ``baseline_folder`` the file is the quiet baseline for this kind from that folder
+        (no findings, even against snapshots from an earlier source). Its baseline marker and
+        the ``skip`` keys (older files, kept as history) are committed in that same write, so a
+        restart either redoes the whole decision or finds it done."""
+        if kind not in ("running", "saved"):
+            raise ValueError(f"unknown config kind {kind!r}")
+        now = now or datetime.now(UTC)
+        state = self.store.get_state(self.device)
+        if state.get("pending_findings"):
+            return [finding_from_document(doc) for doc in state["pending_findings"]]
+        inflight = state.get("inflight")
+        if inflight is None:
+            inflight = self._inflight(text if kind == "running" else None,
+                                      text if kind == "saved" else None, dict(meta), now)
+            if baseline_folder is not None:
+                inflight["baseline"] = {"kind": kind, "folder": baseline_folder,
+                                        "skip": list(skip or [])}
+            state["inflight"] = inflight
+            self.store.set_state(self.device, state)
+        return await self._complete(state, inflight, None)
+
+    def ingested(self) -> set[str]:
+        """File keys ingest() has completed or kept as history at a baseline."""
+        state = self.store.get_state(self.device)
+        keys = set(state.get("ingested", []))
+        inflight = state.get("inflight") or {}
+        if file := inflight.get("marker", {}).get("file"):
+            keys.add(file)  # being processed: tick() resumes it
+        return keys
+
+    def baselined_kinds(self, folder: str) -> set[str]:
+        """Kinds (running, saved) that already have a baseline from this drop folder. Kept
+        apart from the pruned file keys; a different folder starts over."""
+        state = self.store.get_state(self.device)
+        if state.get("baseline_folder") != folder:
+            return set()
+        return set(state.get("baselined_kinds", []))
+
+    def prune_ingested(self, present: set[str]) -> None:
+        """Forget ingested keys of files no longer in the folder (bounds the state)."""
+        state = self.store.get_state(self.device)
+        known = state.get("ingested", [])
+        kept = [key for key in known if key in present]
+        if len(kept) != len(known):
+            state["ingested"] = kept
+            self.store.set_state(self.device, state)
+
+    def _inflight(self, running: str | None, saved: str | None, marker: dict[str, str],
+                  now: datetime) -> dict[str, Any]:
+        inflight: dict[str, Any] = {"running": running, "saved": saved, "marker": marker,
+                                    "at": now.isoformat(), "previous": {}}
+        for kind in ("running", "saved"):
+            previous = self.store.latest(self.device, kind)
+            inflight["previous"][kind] = ({"sha256": previous.sha256,
+                                            "at": previous.at.isoformat(),
+                                            "meta": previous.meta} if previous else None)
+        return inflight
+
+    async def resume(self) -> list[Finding]:
+        """Finish an ingest() interrupted by a crash, or return unacknowledged findings."""
+        state = self.store.get_state(self.device)
+        if state.get("pending_findings"):
+            return [finding_from_document(doc) for doc in state["pending_findings"]]
+        inflight = state.get("inflight")
+        return [] if inflight is None else await self._complete(state, inflight, None)
+
+    async def _complete(self, state: dict[str, Any], inflight: dict[str, Any],
+                        client: ConfigReader | None) -> list[Finding]:
         previous_snapshots = []
         for kind in ("running", "saved"):
             document = inflight["previous"][kind]
@@ -107,11 +204,27 @@ class ConfigPoller:
                 self.device, kind, document["sha256"], datetime.fromisoformat(document["at"]),
                 document["meta"]) if document else None)
         observed = datetime.fromisoformat(inflight["at"])
+        baseline = inflight.get("baseline")
         findings = await self._evaluate(inflight["running"], inflight["saved"],
                                         inflight["marker"], state, observed,
-                                        (previous_snapshots[0], previous_snapshots[1]), client)
-        state.update(marker=inflight["marker"], last_full=observed.isoformat(),
-                     pending_findings=[finding_document(finding) for finding in findings])
+                                        (previous_snapshots[0], previous_snapshots[1]), client,
+                                        quiet=baseline is not None)
+        marker = inflight["marker"]
+        if file := marker.get("file"):
+            skipped = set(baseline["skip"]) if baseline else set()
+            ingested = [key for key in state.get("ingested", [])
+                        if key != file and key not in skipped]
+            # Bounded by the folder: the collector prunes keys of files that are gone.
+            state["ingested"] = [*ingested, *sorted(skipped), file]
+            state["last_ingest"] = observed.isoformat()
+            if baseline:
+                kinds = (set(state.get("baselined_kinds", []))
+                         if state.get("baseline_folder") == baseline["folder"] else set())
+                state.update(baseline_folder=baseline["folder"],
+                             baselined_kinds=sorted(kinds | {baseline["kind"]}))
+        else:
+            state.update(marker=marker, last_full=observed.isoformat())
+        state["pending_findings"] = [finding_document(finding) for finding in findings]
         state.pop("inflight", None)
         self.store.set_state(self.device, state)
         return findings
@@ -122,9 +235,9 @@ class ConfigPoller:
             state.pop("pending_findings")
             self.store.set_state(self.device, state)
 
-    async def _audit(self, client: NitroClient | None, since: datetime) -> _Audit:
+    async def _audit(self, client: ConfigReader | None, since: datetime) -> _Audit:
         status, unavailable_since = (await self.audit_status(self.device, client)
-                                     if self.audit_status and client else (None, None))
+                                     if self.audit_status else (None, None))
         who = None
         if self.attribution and (self.audit_status is None or status is AuditStatus.AVAILABLE):
             who = await asyncio.to_thread(self.attribution, self.device, since)
@@ -135,52 +248,65 @@ class ConfigPoller:
                                 snapshot_id=snapshot.sha256[:12], attribution_status=audit.status,
                                 audit_unavailable_since=audit.unavailable_since)
 
-    async def _evaluate(self, running: str, saved: str, marker: dict[str, str],
+    async def _evaluate(self, running: str | None, saved: str | None, marker: dict[str, str],
                         state: dict[str, Any], now: datetime,
                         previous: tuple[Snapshot | None, Snapshot | None] | None = None,
-                        client: NitroClient | None = None) -> list[Finding]:
-        r_lines, r_norm = _norm(running)
-        s_lines, s_norm = _norm(saved)
+                        client: ConfigReader | None = None, *,
+                        quiet: bool = False) -> list[Finding]:
+        """Record and compare whichever of running/saved is given. Drift and the tamper check
+        need both from one capture. ``quiet``: record only (a new source's baseline)."""
         prev_r, prev_s = previous if previous is not None else (
             self.store.latest(self.device, "running"), self.store.latest(self.device, "saved"))
         findings: list[Finding] = []
+        paired = running is not None and saved is not None
+        file_meta = {key: value for key, value in marker.items() if key not in MARKER_KEYS}
+        meta_marker = marker if paired or "file" not in marker else file_meta
 
-        r_changed = prev_r is None or prev_r.meta.get("norm") != r_norm
-        s_changed = prev_s is None or prev_s.meta.get("norm") != s_norm
-        snap_r = (self.store.put(self.device, "running", running, {"norm": r_norm, **marker},
-                                 now)[0] if r_changed else prev_r)
-        snap_s = (self.store.put(self.device, "saved", saved, {"norm": s_norm, **marker},
-                                 now)[0] if s_changed else prev_s)
-        assert snap_r is not None and snap_s is not None
+        captured: dict[str, tuple[list[str], str, bool, Snapshot, Snapshot | None]] = {}
+        for kind, text, prev in (("running", running, prev_r), ("saved", saved, prev_s)):
+            if text is None:
+                continue
+            lines, norm = _norm(text)
+            header = _header(text)
+            changed = prev is None or prev.meta.get("norm") != norm
+            # A firmware upgrade changes only the "#NS<release> Build" comment, which the norm
+            # ignores: keep that snapshot (firmware is read from it) without a change finding.
+            upgraded = prev is not None and self._previous_header(prev) != header
+            snap = (self.store.put(self.device, kind, text,
+                                   {"norm": norm, "header": header, **meta_marker},
+                                   now)[0] if changed or upgraded else prev)
+            assert snap is not None
+            captured[kind] = (lines, norm, changed, snap, prev)
 
-        prev_r_text = self.store.content(prev_r.sha256) if prev_r is not None else None
-        prev_s_text = self.store.content(prev_s.sha256) if prev_s is not None else None
-
-        if prev_r is None or prev_s is None:
-            log.info("%s: baseline recorded (%d running lines)", self.device, len(r_lines))
+        baseline = quiet or ((prev_r is None or prev_s is None) if paired else all(
+            entry[4] is None for entry in captured.values()))
+        if baseline:
+            log.info("%s: baseline recorded (%s)", self.device, ", ".join(
+                f"{len(entry[0])} {kind} lines" for kind, entry in captured.items()))
         else:
             audit: _Audit | None = None  # looked up once, for the first running/saved change
-            if r_changed:
-                old = config_lines(prev_r_text or "")
-                diff = diff_lines(old, r_lines, self.rules)
+            since = prev_r.at if paired and prev_r is not None else None
+            for kind, (lines, _norm_value, changed, snap, prev) in captured.items():
+                if not changed or prev is None:
+                    continue
+                text = running if kind == "running" else saved
+                assert text is not None
+                prev_text = self.store.content(prev.sha256)
+                diff = diff_lines(config_lines(prev_text), lines, self.rules)
                 if not diff.empty:
-                    audit = audit or await self._audit(client, prev_r.at)
-                    findings.append(self._change(diff, "running", snap_r, audit))
+                    audit = audit or await self._audit(client, since or prev.at)
+                    findings.append(self._change(diff, kind, snap, audit))
                 findings.extend(from_forensic_report(
-                    analyze_config(running, previous_text=prev_r_text, device=self.device),
+                    analyze_config(text, previous_text=prev_text, device=self.device),
                 ))
-            if s_changed:
-                old = config_lines(prev_s_text or "")
-                diff = diff_lines(old, s_lines, self.rules)
-                if not diff.empty:
-                    audit = audit or await self._audit(client, prev_r.at)
-                    findings.append(self._change(diff, "saved", snap_s, audit))
-                findings.extend(from_forensic_report(
-                    analyze_config(saved, previous_text=prev_s_text, device=self.device),
-                ))
-                findings += self._tamper_check(r_lines, s_lines, snap_s.sha256[:12], marker,
-                                               prev_s.meta)
+                if kind == "saved" and paired:
+                    findings += self._tamper_check(captured["running"][0], lines,
+                                                   snap.sha256[:12], marker, prev.meta)
 
+        if not paired:
+            return findings
+        r_lines, r_norm = captured["running"][0], captured["running"][1]
+        s_lines, s_norm = captured["saved"][0], captured["saved"][1]
         drift_id = f"{r_norm[:12]}-{s_norm[:12]}"
         if r_norm != s_norm:
             if state.get("drift_reported") != drift_id:
@@ -193,13 +319,28 @@ class ConfigPoller:
             state.pop("drift_reported", None)
         return findings
 
+    def _previous_header(self, prev: Snapshot) -> str:
+        """The firmware header of a stored snapshot. Snapshots from before the header was
+        recorded in their metadata are read back, so an upgrade is not missed."""
+        if (header := prev.meta.get("header")) is not None:
+            return str(header)
+        try:
+            return _header(self.store.content(prev.sha256))
+        except (OSError, ValueError) as exc:
+            log.warning("%s: previous snapshot %s unreadable (%s); firmware header unknown",
+                        self.device, prev.sha256[:12], type(exc).__name__)
+            return ""
+
     def _tamper_check(self, r_lines: list[str], s_lines: list[str], snap_id: str,
                       marker: dict[str, str], prev_meta: dict[str, Any]) -> list[Finding]:
         """A normal `save config` writes the running config, so after a save every saved
         line exists in running. Saved-only lines mean ns.conf was edited outside the CLI."""
+        save_time = marker.get("lastconfigsavetime", "")
+        if save_time in ("", "None"):
+            return []  # the source cannot tell when ns.conf was last saved: no basis
         extra = sorted(set(s_lines) - set(r_lines))
-        save_time_moved = prev_meta.get("lastconfigsavetime") != marker["lastconfigsavetime"]
-        appliance_says_saved = marker["configchanged"].lower() in ("false", "0")
+        save_time_moved = prev_meta.get("lastconfigsavetime") != save_time
+        appliance_says_saved = marker.get("configchanged", "").lower() in ("false", "0")
         # Save-then-modify within one poll interval also leaves saved-only lines, but then
         # the save time moved and the appliance reports unsaved changes. Only flag when the
         # appliance's own state contradicts the file.

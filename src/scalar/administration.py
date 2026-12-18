@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -28,8 +29,16 @@ from scalar import __version__
 from scalar.appliance import device_snippet
 from scalar.collect.config_poller import ConfigPoller
 from scalar.collect.device_logs import LOG_FILES, DeviceLogStore, LogSource
-from scalar.collect.features import detect_features
-from scalar.config import Config, load_config
+from scalar.collect.dropfolder import DropFolder, DropFolderCollector, DropFolderError
+from scalar.collect.sources import (
+    SourceUnavailable,
+    config_reader,
+    describe,
+    firmware,
+    latest_config,
+    require_nitro,
+)
+from scalar.config import Config, Device, load_config
 from scalar.control import ControlError, ControlRequest
 from scalar.detect.config_diff import diff_configs
 from scalar.detect.config_risk import load_risk_rules
@@ -42,7 +51,7 @@ from scalar.detect.findings import (
 from scalar.detect.hunt_rules import HuntRuleStore, RuleRevisionConflict, run_worker, templates
 from scalar.detect.rules import RuleError
 from scalar.detect.severity import Severity
-from scalar.parse.version import parse_version
+from scalar.parse.version import version_from_config
 from scalar.redact import registry
 from scalar.rsyslog import nftables_conf, rsyslog_conf
 from scalar.runtime import Runtime
@@ -52,12 +61,26 @@ from scalar.secrets.vault import atomic_write
 from scalar.store.archive import RawArchive
 from scalar.store.database import Database
 from scalar.store.snapshots import FileSnapshotStore
-from scalar.transport.nitro import AuthRejected, NitroError, PermissionDenied
+from scalar.transport.nitro import AuthRejected, NitroClient, NitroError, PermissionDenied
+from scalar.transport.ssh import SshError
 from scalar.transport.tls import PinMismatch, fetch_peer_cert
 from scalar.web.auth import AuthenticationError, Role, load_accounts, update_user
+from scalar.web.tokens import (
+    ACTOR_PREFIX as TOKEN_ACTOR_PREFIX,
+)
+from scalar.web.tokens import (
+    TOKEN_ACTIONS,
+    TokenError,
+    create_token,
+    list_tokens,
+    revoke_owned,
+    revoke_token,
+    token_for_actor,
+)
 
 _DEVICE_LOCKED = ("nsip", "ca_bundle", "nitro_port", "nitro_credential", "sweep_credential",
-                  "ssh_hostkey", "mode")
+                  "ssh_hostkey", "mode", "config_source", "nitro", "ssh_port", "ssh_credential",
+                  "dropfolder")
 
 
 def sensitive_changes(current: Config, candidate: Config) -> list[str]:
@@ -67,7 +90,8 @@ def sensitive_changes(current: Config, candidate: Config) -> list[str]:
     old, new = current.model_dump(mode="json"), candidate.model_dump(mode="json")
     if old["web"].get("allow_sensitive_settings") != new["web"].get("allow_sensitive_settings"):
         found.append("web.allow_sensitive_settings")
-    for key in ("nitro_credential", "sweep_credential", "ca_bundle", "nitro_port"):
+    for key in ("nitro_credential", "sweep_credential", "ssh_credential", "ca_bundle",
+                "nitro_port", "ssh_port"):
         if old["defaults"][key] != new["defaults"][key]:
             found.append(f"defaults.{key}")
     if old["defaults"]["fim"]["credential"] != new["defaults"]["fim"]["credential"]:
@@ -102,6 +126,9 @@ ADMIN_ACTIONS = frozenset(
         "users.list",
         "users.save",
         "users.delete",
+        "tokens.list",
+        "tokens.create",
+        "tokens.revoke",
         "credentials.list",
         "credentials.save",
         "credentials.delete",
@@ -145,12 +172,16 @@ OPERATOR_ACTIONS = frozenset(
         "notifications.test",
     }
 )
-SELF_ACTIONS = frozenset({"account.password"})
+SELF_ACTIONS = frozenset(
+    {"account.password", "account.tokens", "account.tokens.create", "account.tokens.revoke"}
+)
 READ_ACTIONS = frozenset(
     {
         "settings.get",
         "settings.validate",
         "users.list",
+        "tokens.list",
+        "account.tokens",
         "credentials.list",
         "audit.list",
         "vault.status",
@@ -181,6 +212,15 @@ class Parameters(BaseModel):
 
 class Named(Parameters):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+class TokenName(Parameters):
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,39}$")
+
+
+class TokenCreate(TokenName):
+    role: Literal["viewer", "operator"] = "viewer"
+    days: int = Field(default=90, ge=1, le=365)
 
 
 class UserUpdate(Named):
@@ -295,7 +335,8 @@ def appliance_failure(error: Exception) -> ControlError:
         message = ("ADC TLS handshake failed. Polling uses NITRO over HTTPS, not SSH. Check "
                    "the management HTTPS port and TLS 1.2+ support; an HTTP-only endpoint "
                    "cannot be used by the current appliance transport.")
-    elif isinstance(error, NitroError | CredentialError):
+    elif isinstance(error, NitroError | CredentialError | SshError | DropFolderError
+                    | SourceUnavailable):
         message = registry.scrub(str(error))
     elif isinstance(error, httpx.TimeoutException | TimeoutError):
         message = ("The ADC connection timed out. Check its management IP, HTTPS port, "
@@ -332,6 +373,40 @@ class Administration:
     def users_path(self) -> Path:
         return self.rt.cfg.paths.state_dir / "web-users.json"
 
+    @property
+    def tokens_path(self) -> Path:
+        return self.rt.cfg.paths.state_dir / "api-tokens.json"
+
+    async def _tokens(self, request: ControlRequest, values: dict[str, Any]) -> dict[str, Any]:
+        """API token management: administrators manage platform tokens and revoke any token;
+        every account manages its own personal tokens, capped at its own role."""
+        action = request.action
+        personal = action.startswith("account.")
+        owner = request.actor if personal else None
+        if action in ("tokens.list", "account.tokens"):
+            Parameters.model_validate(values)
+            return {"items": await asyncio.to_thread(list_tokens, self.tokens_path, owner=owner)}
+        if action in ("tokens.revoke", "account.tokens.revoke"):
+            name = TokenName.model_validate(values).name
+            if not await asyncio.to_thread(revoke_token, self.tokens_path, name, owner=owner):
+                raise ControlError("API token not found", 404)
+            return {"revoked": name}
+        parameters = TokenCreate.model_validate(values)
+        account = None
+        if personal:
+            account = (await asyncio.to_thread(load_accounts, self.users_path))[request.actor]
+            if account.role == "viewer" and parameters.role != "viewer":
+                raise ControlError("A viewer account can only create viewer tokens", 403)
+        try:
+            value, token = await asyncio.to_thread(
+                create_token, self.tokens_path, parameters.name, parameters.role,
+                parameters.days, kind="personal" if personal else "platform", owner=account,
+                owner_name=request.actor if personal else "", created_by=request.actor)
+        except TokenError as exc:
+            raise ControlError(str(exc), 409) from None
+        # The value is returned once and never logged: _audit records only the token name.
+        return {"token": value, **token.summary(value.split("_")[1])}
+
     def _audit(self, request: ControlRequest, outcome: str, *,
                request_id: str = "", duration_ms: float | None = None,
                error: ControlError | None = None, error_type: str | None = None) -> None:
@@ -367,9 +442,17 @@ class Administration:
                     error=error, error_type=error_type,
                 )
 
-            accounts = await asyncio.to_thread(load_accounts, self.users_path)
+            # An api.<name> actor is only ever its verified token: no account fallback, so a
+            # legacy web account with that name cannot borrow (or shadow) a token's rights.
+            api_actor = request.actor.startswith(TOKEN_ACTOR_PREFIX)
+            token = await asyncio.to_thread(
+                token_for_actor, self.tokens_path, request.actor, request.token,
+                self.users_path) if api_actor else None
+            accounts = ({} if api_actor or request.token
+                        else await asyncio.to_thread(load_accounts, self.users_path))
             account = accounts.get(request.actor)
-            permitted = (
+            permitted = (token is not None and token.role == "operator"
+                         and request.action in TOKEN_ACTIONS) or (
                 account is not None
                 and account.enabled
                 and (
@@ -407,7 +490,12 @@ class Administration:
                 error = ControlError(registry.scrub(str(exc)), 422)
                 await record("invalid", error, type(exc).__name__)
                 raise error from None
-            except (NitroError, httpx.TransportError, ssl.SSLError) as exc:
+            except SourceUnavailable as exc:
+                error = ControlError(str(exc), 409)
+                await record("rejected", error, type(exc).__name__)
+                raise error from None
+            except (NitroError, SshError, DropFolderError, httpx.TransportError,
+                    ssl.SSLError) as exc:
                 error = appliance_failure(exc)
                 await record("failed", error, type(exc).__name__)
                 raise error from None
@@ -544,12 +632,15 @@ class Administration:
                 create_only=parameters.create,
             )
             return {"saved": parameters.name}
+        if action.startswith(("tokens.", "account.tokens")):
+            return await self._tokens(request, values)
         if action == "users.delete":
             parameters = Named.model_validate(values)
             if parameters.name == request.actor:
                 raise ControlError("You cannot delete your own account", 409)
             await asyncio.to_thread(update_user, self.users_path, parameters.name, remove=True)
-            return {"deleted": parameters.name}
+            revoked = await asyncio.to_thread(revoke_owned, self.tokens_path, parameters.name)
+            return {"deleted": parameters.name, "revoked_tokens": revoked}
         if action == "credentials.list":
             Parameters.model_validate(values)
             return await asyncio.to_thread(self._credentials)
@@ -586,23 +677,33 @@ class Administration:
             }
         if action == "credentials.test":
             parameters = Named.model_validate(values)
-            devices = [
-                device
+            reference = f"local:{parameters.name}"
+            # Each transport that logs in with this reference, tested on its own: a read-only
+            # version check, so another transport's TLS or account cannot fail this one.
+            checks = [
+                (device, transport)
                 for device in self.rt.cfg.devices
-                if self.rt.cfg.nitro_ref(device) == f"local:{parameters.name}"
+                for transport, uses in (
+                    ("ssh", device.config_source == "ssh"
+                     and self.rt.cfg.ssh_ref(device) == reference),
+                    ("nitro", device.nitro and self.rt.cfg.nitro_ref(device) == reference))
+                if uses
             ]
-            if not devices:
-                raise ControlError("No active appliance references this NITRO credential", 409)
+            if not checks:
+                raise ControlError("No active appliance references this NITRO or SSH "
+                                   "credential", 409)
             results = []
-            for device in devices:
+            for device, transport in checks:
                 try:
-                    result = await self._device_operation("device.probe", device.name)
-                    results.append({"device": device.name, "ok": True, **result})
-                except (NitroError, CredentialError, OSError, ValueError,
+                    version = await self._credential_check(device, transport)
+                    results.append({"device": device.name, "transport": transport, "ok": True,
+                                    "version": version})
+                except (NitroError, SshError, CredentialError, OSError, ValueError,
                         httpx.TransportError, ControlError) as exc:
                     results.append(
                         {
                             "device": device.name,
+                            "transport": transport,
                             "ok": False,
                             "error": str(exc) if isinstance(exc, ControlError)
                             else str(appliance_failure(exc)),
@@ -815,6 +916,57 @@ class Administration:
         except KeyError:
             raise ControlError("Device is not in the applied inventory. "
                                "Save its settings before polling.", 409) from None
+        if action == "logs.fetch":
+            require_nitro(device, "Pulling appliance logs")
+        uses_nitro = device.nitro and (action != "device.poll" or device.config_source == "nitro")
+        if uses_nitro:
+            self._check_tls(device)
+        store = FileSnapshotStore(self.rt.cfg.paths.state_dir / "configs",
+                                  scrubber=self.rt.config_scrubber)
+        async with self.rt.device_lock(name):
+            if action == "logs.fetch":
+                async with self.rt.nitro_client(device) as client:
+                    return await self._fetch_logs(client, name, sources)
+            if action == "device.poll":
+                alerts = await self._poll(device, store)
+                return {"findings": [finding_document(finding) for finding in alerts]}
+            if action == "device.exposure":
+                found = await firmware(self.rt, store, device)
+                report = assess(name, found.version, found.features, load_cve_data())
+                for finding in from_exposure(report):
+                    await asyncio.to_thread(
+                        self.database.save_finding, finding, self._targets(finding)
+                    )
+                return {
+                    "version": found.raw,
+                    "version_source": found.version_source,
+                    "features_source": found.features_source,
+                    "warnings": report.warnings,
+                    "lifecycle": report.lifecycle_status,
+                    "results": [
+                        {
+                            "cve": result.advisory.id,
+                            "status": str(result.status),
+                            "fixed_in": str(result.fixed_in) if result.fixed_in else None,
+                            "gate": result.gate_detail,
+                        }
+                        for result in report.results
+                    ],
+                }
+            return await self._probe(device, store)
+
+    async def _credential_check(self, device: Device, transport: str) -> str:
+        if device.name not in {item.name for item in self.rt.cfg.devices}:
+            raise ControlError("Device is not in the applied inventory", 409)
+        async with self.rt.device_lock(device.name):
+            if transport == "ssh":
+                async with self.rt.ssh_client(device) as ssh:
+                    return await ssh.version_string()
+            self._check_tls(device)
+            async with self.rt.nitro_client(device) as client:
+                return await client.version_string()
+
+    def _check_tls(self, device: Device) -> None:
         if (device.spki_pinning and not device.spki_pin
             and not (device.ca_bundle or self.rt.cfg.defaults.ca_bundle)):
             raise ControlError("TLS verification is not configured for this ADC. Self-signed "
@@ -829,70 +981,91 @@ class Administration:
                 raise ControlError("The SPKI pin is not a valid SHA-256 fingerprint. "
                                    "Use Inspect TLS key, verify the fingerprint, "
                                    "then save it.", 409)
-        async with self.rt.device_lock(name), self.rt.nitro_client(device) as client:
-            if action == "logs.fetch":
-                logs = DeviceLogStore(self.rt.cfg.paths.state_dir / "device-logs")
-                captures, errors = [], []
-                for source in dict.fromkeys(sources or LOG_FILES):
-                    path = Path(LOG_FILES[source])
-                    try:
-                        async with asyncio.timeout(15):
-                            content = await client.system_file(path.name, str(path.parent))
-                        captures.append(await asyncio.to_thread(logs.put, name, source, content))
-                    except AuthRejected:
-                        raise
-                    except PermissionDenied:
-                        raise ControlError(
-                            "The ADC command policy denies read-only systemfile access. Ask its "
-                            "administrator to review log-read permissions, or upload exported "
-                            "logs instead.", 403) from None
-                    except (NitroError, httpx.TransportError, TimeoutError) as exc:
-                        errors.append({"source": source, "path": str(path),
-                                       "error": str(appliance_failure(exc))})
-                return {"device": name, "captures": captures, "errors": errors}
-            if action == "device.poll":
-                poller = ConfigPoller(
-                    name,
-                    FileSnapshotStore(self.rt.cfg.paths.state_dir / "configs"),
-                    load_risk_rules(),
-                    full_refresh=timedelta(0),
-                )
-                alerts = await poller.tick(client)
-                for finding in alerts:
-                    await asyncio.to_thread(
-                        self.database.save_finding, finding, self._targets(finding)
-                    )
-                await asyncio.to_thread(poller.acknowledge)
-                return {"findings": [finding_document(finding) for finding in alerts]}
+
+    async def _fetch_logs(self, client: NitroClient, name: str,
+                          sources: list[LogSource] | None) -> dict[str, Any]:
+        logs = DeviceLogStore(self.rt.cfg.paths.state_dir / "device-logs")
+        captures, errors = [], []
+        for source in dict.fromkeys(sources or LOG_FILES):
+            path = Path(LOG_FILES[source])
+            try:
+                async with asyncio.timeout(15):
+                    content = await client.system_file(path.name, str(path.parent))
+                captures.append(await asyncio.to_thread(logs.put, name, source, content))
+            except AuthRejected:
+                raise
+            except PermissionDenied:
+                raise ControlError(
+                    "The ADC command policy denies read-only systemfile access. Ask its "
+                    "administrator to review log-read permissions, or upload exported "
+                    "logs instead.", 403) from None
+            except (NitroError, httpx.TransportError, TimeoutError) as exc:
+                errors.append({"source": source, "path": str(path),
+                               "error": str(appliance_failure(exc))})
+        return {"device": name, "captures": captures, "errors": errors}
+
+    async def _poll(self, device: Device, store: FileSnapshotStore) -> list[Finding]:
+        """One collection pass from the device's configured source, like the daemon's. Each
+        finding is saved before the poller forgets it, so a database error loses nothing."""
+        poller = ConfigPoller(device.name, store, load_risk_rules(), full_refresh=timedelta(0))
+        found: list[Finding] = []
+
+        async def keep(finding: Finding) -> None:
+            await asyncio.to_thread(self.database.save_finding, finding, self._targets(finding))
+            found.append(finding)
+
+        if device.config_source == "dropfolder":
+            cfg = self.rt.cfg
+            collector = DropFolderCollector(
+                device.name, DropFolder(cfg.dropfolder_path(device),
+                                        max_bytes=cfg.defaults.dropfolder.max_bytes,
+                                        settle_seconds=cfg.defaults.dropfolder.settle_seconds),
+                poller, timedelta(hours=cfg.dropfolder_stale_hours(device)))
+            await collector.collect(keep)
+            return found
+        reader = (self.rt.ssh_session(device) if device.config_source == "ssh"
+                  else config_reader(self.rt, device))
+        async with reader as client:
+            for finding in await poller.tick(client):
+                await keep(finding)
+        await asyncio.to_thread(poller.acknowledge)
+        return found
+
+    async def _probe(self, device: Device, store: FileSnapshotStore) -> dict[str, Any]:
+        result: dict[str, Any] = {"source": describe(device)}
+        if device.config_source == "dropfolder":
+            cfg = self.rt.cfg
+            folder = DropFolder(cfg.dropfolder_path(device),
+                                max_bytes=cfg.defaults.dropfolder.max_bytes,
+                                settle_seconds=cfg.defaults.dropfolder.settle_seconds)
+            scan = await asyncio.to_thread(folder.scan)
+            text = await asyncio.to_thread(latest_config, store, device.name)
+            result.update({
+                "path": str(folder.path),
+                "ready_files": [item.name for item in scan.ready][-20:],
+                "waiting_files": scan.waiting,
+                "rejected_files": [{"name": item.name, "reason": item.reason}
+                                   for item in scan.rejected],
+            })
+            if text:
+                with contextlib.suppress(ValueError):
+                    result["version"] = version_from_config(text, device.firmware_variant).raw
+        elif device.config_source == "ssh":
+            async with self.rt.ssh_session(device) as ssh:
+                running, saved = await ssh.running_config(), await ssh.saved_config()
+                result.update({"version": await ssh.version_string(),
+                               "state": await ssh.config_state(),
+                               "running_bytes": len(running), "saved_bytes": len(saved)})
+        if not device.nitro:
+            return result
+        async with self.rt.nitro_client(device) as client:
             version = await client.version_string()
-            if action == "device.exposure":
-                report = assess(
-                    name,
-                    parse_version(version, device.firmware_variant),
-                    await detect_features(client),
-                    load_cve_data(),
-                )
-                for finding in from_exposure(report):
-                    await asyncio.to_thread(
-                        self.database.save_finding, finding, self._targets(finding)
-                    )
-                return {
-                    "version": version,
-                    "warnings": report.warnings,
-                    "lifecycle": report.lifecycle_status,
-                    "results": [
-                        {
-                            "cve": result.advisory.id,
-                            "status": str(result.status),
-                            "fixed_in": str(result.fixed_in) if result.fixed_in else None,
-                            "gate": result.gate_detail,
-                        }
-                        for result in report.results
-                    ],
-                }
+            if device.config_source != "nitro":
+                return {**result, "nitro_version": version}
             state = await client.config_state()
             running, saved = await client.running_config(), await client.saved_config()
             return {
+                **result,
                 "version": version,
                 "state": state,
                 "ha_nodes": await client.ha_nodes(),
@@ -1025,11 +1198,18 @@ class Administration:
         warnings = []
         if not cfg.devices:
             warnings.append("No appliances are configured")
-        if any(device.mode != "observe" for device in cfg.devices):
-            warnings.append("Active SSH collection is not implemented; monitoring will not start")
-        if any(device.spki_pinning and not device.spki_pin
+        if active := [device.name for device in cfg.devices if device.mode != "observe"]:
+            warnings.append(
+                "mode: active (SSH log pulls and host sweeps) is not implemented; monitoring "
+                f"will not start ({', '.join(active)}). For read-only SSH config collection use "
+                "mode: observe with config_source: ssh")
+        if any(device.nitro and device.spki_pinning and not device.spki_pin
                and not (device.ca_bundle or cfg.defaults.ca_bundle) for device in cfg.devices):
             warnings.append("Some appliances do not have a TLS pin or CA trust configured")
+        if fim_off := [device.name for device in cfg.devices
+                       if device.fim.enabled and not device.nitro]:
+            warnings.append("File-integrity monitoring uses NITRO and is not available with "
+                            f"NITRO off ({', '.join(fim_off)})")
         if cfg.web.allow_http:
             warnings.append("Dashboard HTTP is enabled: passwords and sessions cross the "
                             "network unencrypted")

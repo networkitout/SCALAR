@@ -32,6 +32,9 @@ class ControlRequest(BaseModel):
     actor: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
     action: str = Field(pattern=r"^[a-z][a-z.]{0,63}$")
     parameters: dict[str, Any] = Field(default_factory=dict)
+    # The ID of the API token the web service verified, for an ``api.<name>`` actor. The
+    # daemon authorizes that token, never a token or account found by the actor's name.
+    token: str | None = Field(default=None, pattern=r"^[a-z0-9]{12}$")
 
 
 def _local_uid() -> int:
@@ -63,10 +66,11 @@ class ControlClient:
         self.path = path
 
     async def call(
-        self, actor: str, action: str, parameters: dict[str, Any] | None = None
+        self, actor: str, action: str, parameters: dict[str, Any] | None = None, *,
+        token: str | None = None,
     ) -> dict[str, Any]:
         raw = (
-            ControlRequest(actor=actor, action=action, parameters=parameters or {})
+            ControlRequest(actor=actor, action=action, parameters=parameters or {}, token=token)
             .model_dump_json()
             .encode()
             + b"\n"

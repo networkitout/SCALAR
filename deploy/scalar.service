@@ -40,6 +40,11 @@ AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/etc/scalar
+# ns.conf drop folder (config_source: dropfolder), one subfolder per device. Read-only for
+# SCALAR; your backup tooling writes it. With PrivateUsers=yes only the scalar user and group
+# are mapped, so files must be readable by group scalar (see README). The leading "-" lets
+# the unit start when the folder does not exist; change the path with paths.dropfolder.
+ReadOnlyPaths=-/var/lib/scalar-drop
 PrivateTmp=yes
 PrivateDevices=yes
 PrivateUsers=yes

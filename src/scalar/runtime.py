@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
 
 from scalar.config import DEFAULT_CONFIG_PATH, Config, Device
+from scalar.parse.nsconf import redact_config
+from scalar.redact import registry
 from scalar.secrets.base import Credential
 from scalar.secrets.key_file import key_file_path, read_key_file
 from scalar.secrets.resolver import CredentialRef, LockoutGuard, Resolver
@@ -21,6 +24,7 @@ from scalar.secrets.systemd_creds import (
 )
 from scalar.secrets.vault import Vault
 from scalar.transport.nitro import NitroClient, NitroTarget
+from scalar.transport.ssh import SshClient, SshTarget
 
 KeyLoader = Callable[[], bytes]
 
@@ -68,6 +72,18 @@ class ReloadingVaultProvider:
     def get(self, name: str) -> Credential:
         return self.vault.get(name)
 
+    def state(self) -> str:
+        """The vault file's current state, in register_all()'s format (stat only)."""
+        return ":".join(str(part) for part in self._stat())
+
+    def register_all(self) -> str:
+        """Register every vault secret with the redaction registry (creating a Credential
+        does) and return an identifier of this vault state, for re-scrubbing on change."""
+        vault = self.vault
+        for name in vault.names():
+            vault.get(name)
+        return ":".join(str(part) for part in self._stamp or ())
+
 
 @dataclass
 class Runtime:
@@ -80,6 +96,15 @@ class Runtime:
     _provider: ReloadingVaultProvider | None = field(default=None, init=False)
     _resolver: Resolver | None = field(default=None, init=False)
     _device_locks: dict[str, asyncio.Lock] = field(default_factory=dict, init=False)
+    # The daemon's open SSH connection per device (its config poller's), reused under the
+    # device lock by other checks so an appliance sees one SSH session per device.
+    live_ssh: dict[str, SshClient] = field(default_factory=dict, init=False)
+
+    def config_scrubber(self, text: str) -> tuple[str, str]:
+        """Redact a config and remove every vault secret (daemon side: it holds the vault).
+        Returns the text and the vault state whose secrets were registered."""
+        vault_state = self.provider.register_all()
+        return registry.scrub(redact_config(text)), vault_state
 
     def device_lock(self, name: str) -> asyncio.Lock:
         return self._device_locks.setdefault(name, asyncio.Lock())
@@ -115,4 +140,34 @@ class Runtime:
             lambda: self.resolver.resolve(ref, device=d.name),
             on_auth_rejected=lambda: self.guard.record_rejection(d.name, ref),
             transport=self.nitro_transport(d) if self.nitro_transport else None,
+        )
+
+    def ssh_target(self, d: Device) -> SshTarget:
+        return SshTarget(
+            name=d.name,
+            host=d.nsip,
+            hostkey=d.ssh_hostkey or "",
+            port=d.ssh_port or self.cfg.defaults.ssh_port,
+        )
+
+    @contextlib.asynccontextmanager
+    async def ssh_session(self, d: Device) -> AsyncIterator[SshClient]:
+        """The daemon poller's open SSH connection to ``d`` (left open), or else a new one
+        closed afterwards. Use under the device lock. Not for credential tests: those must
+        log in afresh."""
+        live = self.live_ssh.get(d.name)
+        if live is not None:
+            yield live
+            return
+        async with self.ssh_client(d) as client:
+            yield client
+
+    def ssh_client(self, d: Device) -> SshClient:
+        """A read-only SSH client for ``d`` (config_source: ssh) with its SSH account. A login
+        rejection locks out only that device and credential, as for NITRO."""
+        ref = CredentialRef.parse(self.cfg.ssh_ref(d))
+        return SshClient(
+            self.ssh_target(d),
+            lambda: self.resolver.resolve(ref, device=d.name),
+            on_auth_rejected=lambda: self.guard.record_rejection(d.name, ref),
         )

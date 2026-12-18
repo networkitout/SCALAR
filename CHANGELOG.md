@@ -2,6 +2,84 @@
 
 ## Unreleased
 
+**Collection without NITRO.** Each device now chooses where its ns.conf and firmware build
+come from (`config_source`), and whether NITRO is used at all (`nitro`). Existing
+configurations are unchanged: both default to NITRO.
+- `config_source: ssh` reads the running and saved config, change times and firmware over
+  read-only SSH (asyncssh). Only four `show` commands can be sent, enforced in code; the host
+  key is pinned with `ssh_hostkey`; one attempt per connection with the `sc_ssh` vault
+  credential (password or SSH key), never retried after a rejection. `scalar snippets` prints
+  the `sc_ssh` account and its command policy.
+- `config_source: dropfolder` ingests ns.conf files written by existing backup tooling into the
+  same snapshot history, so diffs, risk scoring, forensics and `/api/v1/devices/<name>/config`
+  work unchanged. Files are untrusted: size limits, no symlinks, hard links, set-id or
+  world-writable files, no archives, read only once settled. A name containing `running` is a
+  running config; anything else is a saved ns.conf. The firmware build comes from the
+  `#NS14.1 Build 47.46` header, and the CVE feature gates from the config text.
+  `dropfolder-stale` fires when no new file arrives within `stale_after_hours`.
+- With `nitro: false` a device needs no NITRO account, TLS pin or CA bundle. File-integrity
+  monitoring, log pulls and live feature detection report "not available for this source"
+  instead of failing health.
+- Each device's source and its health appear in `status.json` (`source`, `config`), on the
+  Health page, in the Settings device editor and in `/api/v1/devices`. `nitro` in
+  `status.json` keeps its meaning for NITRO-sourced devices.
+- The drop folder (`paths.dropfolder`, default `/var/lib/scalar-drop`) is read-only in
+  `deploy/scalar.service` (`ReadOnlyPaths=`) and a read-only bind mount (`docker-data/dropfolder`)
+  for the `scalar` container in `compose.yaml`. Docker egress rules open the SSH port for
+  `ssh` devices. New dependency: `asyncssh`.
+- `mode: active` (SSH log pulls and host sweeps) is still unavailable; its warning now points
+  to `config_source: ssh`.
+
+**Programmatic API.** A stable, read-only JSON API under `/api/v1` on the dashboard service,
+authenticated with expiring bearer tokens. *Platform* tokens belong to the installation and
+survive staff changes: administrators manage them under Users > API tokens or with `scalar web
+token-create | token-list | token-revoke`. *Personal* tokens belong to one account (My account >
+My API tokens), are capped at its role and stop working when it is disabled, deleted or
+its password changes. `viewer` tokens read daemon telemetry, devices, findings, events and redacted
+ns.conf history and diffs (also as plain text). `operator` tokens also read raw syslog from the
+archive, pulled appliance log files and hunt runs, through the audited daemon. Tokens cannot
+reach any `POST` route. See "Programmatic API" in the README.
+
+**Review fixes for the API and Docker HTTPS site.**
+- The daemon writes a redacted, vault-scrubbed copy of every ns.conf snapshot; the dashboard
+  and `/api/v1` serve only those (the web service never has vault secrets to scrub with).
+- Daemon calls on behalf of an API token carry the token ID the web service verified. A
+  revoked or replaced token gets nothing, an `api.` name is never an account, and new
+  account names cannot start with `api.`.
+- API tokens are accepted only under `/api/v1`, not on the dashboard's routes.
+- A malformed token file is rejected cleanly; failed-token tracking keeps 20 entries per address.
+- `nginx-scalar.conf` uses `listen ... ssl http2` (Ubuntu 24.04's nginx 1.24 rejects
+  `http2 on;`), and `nginx-scalar-install.sh` restores the previous SCALAR site if `nginx -t`
+  fails on a rerun.
+
+**Second review round.**
+- Scrubbed ns.conf copies carry the vault state they were made with; after a credential is
+  added or rotated, older copies are withheld (`503`) within 15 seconds until rewritten. A
+  scrubbing failure no longer blocks recording a capture, and a damaged history entry is
+  skipped by the backfill instead of stopping the daemon.
+- SSH: one deadline covers opening the channel as well as reading the output; a cut-off or
+  unparseable config is refused before it is stored; the exposure check and the dashboard's
+  poll and probe reuse the poller's connection (one SSH session per device; credential tests
+  still log in afresh), and feature gates come from the running config.
+  A damaged `ssh_hostkey` is rejected when the settings are saved.
+- Drop folder: non-UTF-8 files are refused; the first file from a new folder is a quiet
+  baseline, recorded in one step with the files it keeps as history; unreadable files no
+  longer block newer ones; a delayed older backup cannot hide a newer firmware build; and a
+  firmware-only change is seen against snapshots recorded by earlier releases.
+- `nginx-scalar-install.sh` picks the first enabled site whose certificate covers the host name.
+
+**Clean configuration on install.** `deploy/config.example.yaml` and
+`deploy/docker/config.docker.yaml` no longer ship placeholder appliances, an HA pair or
+notification destinations (SCALAR tried to deliver to the placeholders). Add your own in the
+file or the dashboard; the README shows each section's shape. Tests use
+`tests/fixtures/config.sample.yaml`.
+
+**Docker fixes.** A checkout made with a restrictive umask (for example 007) no longer stops
+`db` from starting: the PostgreSQL init script now comes from the image through a `db-initdb`
+volume instead of a bind mount, and every file the image copies has an explicit mode (this also
+lets rsyslog run `scalar-rotate-quarantine`). `deploy/docker/nginx-scalar.conf` and
+`nginx-scalar-install.sh` add HTTPS dashboard access on port 8443 alongside other sites.
+
 **Documentation.** The README now starts with installation: a table to choose between the
 native, Docker and Docker Desktop installs, a shared "What goes in config.yaml" guide, and
 numbered steps for each method. Fixes where the docs and files disagreed:

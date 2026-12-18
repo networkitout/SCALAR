@@ -24,8 +24,10 @@ from scalar.control import MAX_REQUEST, ControlClient, ControlError
 from scalar.detect.findings import Finding
 from scalar.detect.severity import Severity
 from scalar.store.database import Database
+from scalar.web.api import build_router
 from scalar.web.auth import AuthenticationError, AuthStore, LoginThrottled, Session, load_users
 from scalar.web.data import WebData
+from scalar.web.tokens import TokenError, TokenStore, TokenThrottled
 
 COOKIE = "scalar_session"
 STATIC = Path(__file__).parent / "static"
@@ -47,12 +49,14 @@ class ReauthenticationBody(BaseModel):
 
 class AdministrationClient(Protocol):
     async def call(self, actor: str, action: str,
-                   parameters: dict[str, Any] | None = None) -> dict[str, Any]: ...
+                   parameters: dict[str, Any] | None = None, *,
+                   token: str | None = None) -> dict[str, Any]: ...
 
 
 def create_app(cfg: Config, database: Database | None = None, *, demo: bool = False,
                control: AdministrationClient | None = None,
-               auth_store: AuthStore | None = None) -> FastAPI:
+               auth_store: AuthStore | None = None,
+               token_store: TokenStore | None = None) -> FastAPI:
     if demo and (database is None or database.engine.dialect.name != "sqlite"):
         raise ValueError("demo mode requires an isolated SQLite database")
     store = database or Database(cfg.database_url)
@@ -60,6 +64,7 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
     auth = auth_store or AuthStore(
         cfg.paths.state_dir / "web-users.json", session_seconds=cfg.web.session_hours * 3600
     )
+    tokens = token_store or TokenStore(cfg.paths.state_dir / "api-tokens.json", auth.accounts)
     administration = control or ControlClient(cfg.paths.control_socket)
 
     @asynccontextmanager
@@ -95,6 +100,11 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
             return RedirectResponse(
                 cfg.web.public_url.rstrip("/") + request.url.path, status_code=307
             )
+        if (request.method not in {"GET", "HEAD"}
+                and request.headers.get("authorization", "").lower().startswith("bearer ")):
+            # API tokens are read-only: never let one reach a state-changing route.
+            return JSONResponse({"detail": "API tokens are read-only"}, status_code=405,
+                                headers={"Allow": "GET, HEAD"})
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             length = request.headers.get("content-length", "")
             limit = MAX_REQUEST if request.url.path == "/api/admin/action" else 8192
@@ -125,6 +135,8 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
         return response
 
     def session(request: Request) -> Session:
+        """Dashboard routes: the signed-in browser session only. A bearer token is never
+        accepted here, so tokens reach nothing outside /api/v1."""
         if demo:
             return Session("Preview", "preview", float("inf"), "preview")
         try:
@@ -135,9 +147,32 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
             raise HTTPException(401, "Sign in required")
         return current
 
+    def api_session(request: Request) -> Session:
+        """/api/v1: a bearer API token, or the signed-in browser session."""
+        if demo:
+            return Session("Preview", "preview", float("inf"), "preview")
+        scheme, _, value = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() == "bearer":
+            remote = request.client.host if request.client else "local"
+            challenge = {"WWW-Authenticate": 'Bearer realm="scalar"'}
+            try:
+                identity, token = tokens.authenticate(value.strip(), remote)
+            except TokenThrottled as exc:
+                raise HTTPException(429, str(exc), headers={"Retry-After": "300"}) from None
+            except TokenError:
+                raise HTTPException(401, "Invalid or expired API token",
+                                    headers=challenge) from None
+            except (OSError, ValueError):
+                raise HTTPException(503, "API authentication is unavailable") from None
+            return Session(token.actor, "", float("inf"), identity, token.role,
+                           authenticated_at=float("-inf"), token=identity)
+        return session(request)
+
     def mutation(request: Request, current: Annotated[Session, Depends(session)]) -> Session:
         if demo:
             raise HTTPException(409, "Actions are disabled in the preview")
+        if current.token is not None or not current.csrf:
+            raise HTTPException(403, "API tokens are read-only")
         if not hmac.compare_digest(request.headers.get("x-csrf-token", ""), current.csrf):
             raise HTTPException(403, "Session verification failed")
         return current
@@ -213,7 +248,8 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
                            current: Annotated[Session, Depends(session)]) -> dict[str, Any]:
         if demo:
             if body.action not in {"settings.get", "users.list", "credentials.list", "vault.status",
-                                   "platform.status", "rules.list", "audit.list"}:
+                                   "platform.status", "rules.list", "audit.list",
+                                   "tokens.list", "account.tokens"}:
                 raise HTTPException(409, "Actions are disabled in the preview")
         else:
             mutation(request, current)
@@ -222,7 +258,9 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
                    (body.action in ADMIN_ACTIONS and current.role == "admin"))
         if not allowed:
             raise HTTPException(403, "This operation is not permitted for your role")
-        if (body.action not in READ_ACTIONS and body.action not in SELF_ACTIONS
+        # account.password verifies the current password itself; every other change,
+        # including creating a personal API token, needs a recent sign-in.
+        if (body.action not in READ_ACTIONS and body.action != "account.password"
                 and time.monotonic() - current.authenticated_at > 600):
             raise HTTPException(428, "Reauthentication required")
         result = await administration.call(current.username, body.action, body.parameters)
@@ -331,6 +369,8 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
             "ha_pairs": [pair.model_dump() for pair in cfg.ha_pairs],
             "version": __version__,
         }
+
+    app.include_router(build_router(lambda: data, api_session, administration))
 
     @app.get("/")
     def index() -> FileResponse:

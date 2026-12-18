@@ -107,6 +107,9 @@ def update_user(
         raise AuthenticationError(
             "username must be 1-64 letters, digits, dots, underscores or hyphens"
         )
+    if username.lower().startswith("api.") and not remove:
+        # api.<name> identifies an API token to the daemon; an account must not share it.
+        raise AuthenticationError("usernames starting with 'api.' are reserved for API tokens")
     if password is not None and not 16 <= len(password) <= 256:
         raise AuthenticationError("password must be between 16 and 256 characters")
     if role is not None and role not in ("admin", "operator", "viewer"):
@@ -119,6 +122,9 @@ def update_user(
             raise AuthenticationError("user already exists")
         if previous is None and (encoded is None or remove):
             raise AuthenticationError("user does not exist")
+        if previous is None and username.casefold().startswith("api."):
+            # The daemon audit log attributes API token requests to "api.<token name>".
+            raise AuthenticationError("usernames starting with 'api.' are reserved for API tokens")
         if remove:
             users.pop(username)
         else:
@@ -150,6 +156,8 @@ class Session:
     version: str
     role: Role = "admin"
     authenticated_at: float = field(default_factory=time.monotonic)
+    # Set for API bearer-token sessions: the token's identifier. Such sessions are read-only.
+    token: str | None = None
 
 
 class AuthStore:
@@ -178,6 +186,10 @@ class AuthStore:
         users = load_accounts(self.path)
         self._cache = (stamp, users)
         return users
+
+    def accounts(self) -> dict[str, User]:
+        """Current accounts (cached until the user file changes)."""
+        return self._accounts()
 
     @staticmethod
     def _key(value: str) -> str:

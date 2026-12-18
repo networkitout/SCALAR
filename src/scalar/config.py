@@ -45,8 +45,23 @@ def _check_ip(v: str) -> str:
 
 
 class DeviceMode(StrEnum):
-    OBSERVE = "observe"  # NITRO config polling, stats and exposure only
+    OBSERVE = "observe"  # read-only config collection, exposure and syslog only
     ACTIVE = "active"  # also SSH log pulls and host sweeps (only after `probe` passes)
+
+
+class ConfigSource(StrEnum):
+    """Where a device's ns.conf (running and saved) comes from. See collect/sources.py."""
+
+    NITRO = "nitro"  # NITRO nsrunningconfig / nssavedconfig (the default)
+    DROPFOLDER = "dropfolder"  # files written by existing backup tooling (collect/dropfolder.py)
+    SSH = "ssh"  # read-only allowlisted show commands over SSH (transport/ssh.py)
+
+
+# An OpenSSH public key line ("ssh-ed25519 AAAAC3... [comment]"), as `ssh-keyscan` prints it
+# after the host name. Only the key is pinned; a fingerprint cannot be passed to the client.
+_HOSTKEY_RE = re.compile(
+    r"^(?:ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|rsa-sha2-(?:256|512)|ssh-rsa)"
+    r" [A-Za-z0-9+/]{40,4096}={0,2}(?: [ -~]{0,200})?$")
 
 
 class Intervals(_Strict):
@@ -75,16 +90,33 @@ class FimDefaults(_Strict):
     _v_credential = field_validator("credential")(_check_ref)
 
 
+class DropFolderDefaults(_Strict):
+    """ns.conf files dropped by backup tooling (collect/dropfolder.py)."""
+
+    # No new file within this window raises dropfolder-stale (daily backups plus slack).
+    stale_after_hours: Annotated[int, Field(ge=1, le=24 * 31)] = 26
+    max_bytes: Annotated[int, Field(ge=65536, le=256 * 1024 * 1024)] = 32 * 1024 * 1024
+    # A file is read only once it has not changed for this long (no half-written copies).
+    settle_seconds: Annotated[int, Field(ge=5, le=3600)] = 60
+
+
 class Defaults(_Strict):
     nitro_credential: str = "local:sc_nitro"
     sweep_credential: str = "local:sc_sweep"
+    # Read-only SSH config collection (config_source: ssh); `scalar snippets` prints it.
+    ssh_credential: str = "local:sc_ssh"
     nitro_port: Annotated[int, Field(ge=1, le=65535)] = 443
     ssh_port: Annotated[int, Field(ge=1, le=65535)] = 22
     ca_bundle: str | None = None
     intervals: Intervals = Intervals()
     fim: FimDefaults = FimDefaults()
+    dropfolder: DropFolderDefaults = DropFolderDefaults()
+    # Seconds between SSH config checks. Each check is one exec on a kept-open connection,
+    # and every command is written to the appliance's audit log, so this is slower than NITRO.
+    ssh_interval: Annotated[int, Field(ge=60, le=86400)] = 300
 
-    _v_nitro = field_validator("nitro_credential", "sweep_credential")(_check_ref)
+    _v_nitro = field_validator("nitro_credential", "sweep_credential",
+                               "ssh_credential")(_check_ref)
 
 
 class DeviceFim(_Strict):
@@ -97,10 +129,27 @@ class DeviceFim(_Strict):
         return _check_ref(v) if v is not None else v
 
 
+class DeviceDropFolder(_Strict):
+    # Default: <paths.dropfolder>/<device name>. Host-managed like every path.
+    path: Path | None = None
+    stale_after_hours: Annotated[int | None, Field(ge=1, le=24 * 31)] = None
+
+    @field_validator("path")
+    @classmethod
+    def _absolute(cls, value: Path | None) -> Path | None:
+        if value is not None and (not value.is_absolute() or ".." in value.parts):
+            raise ValueError("dropfolder.path must be an absolute path without '..'")
+        return value
+
+
 class Device(_Strict):
     name: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")]
     nsip: str
     mode: DeviceMode = DeviceMode.OBSERVE
+    config_source: ConfigSource = ConfigSource.NITRO
+    # NITRO at all: config (when config_source is nitro), live feature detection, FIM and
+    # log pulls. Off, the device needs no NITRO account, TLS pin or CA bundle.
+    nitro: bool = True
     spki_pin: str | None = None
     spki_pinning: bool = True
     ca_bundle: str | None = None
@@ -109,6 +158,8 @@ class Device(_Strict):
     ssh_port: Annotated[int | None, Field(ge=1, le=65535)] = None
     nitro_credential: str | None = None
     sweep_credential: str | None = None
+    ssh_credential: str | None = None
+    dropfolder: DeviceDropFolder = DeviceDropFolder()
     firmware_variant: Literal["fips", "ndcpp"] | None = None
     syslog_sources: list[str] = []
     timezone: str = "UTC"
@@ -126,7 +177,7 @@ class Device(_Strict):
             raise ValueError("unknown device timezone") from exc
         return value
 
-    @field_validator("nitro_credential", "sweep_credential")
+    @field_validator("nitro_credential", "sweep_credential", "ssh_credential")
     @classmethod
     def _v_ref(cls, v: str | None) -> str | None:
         return _check_ref(v) if v is not None else v
@@ -140,7 +191,37 @@ class Device(_Strict):
     def _active_requires_hostkey(self) -> Device:
         if self.mode is DeviceMode.ACTIVE and not self.ssh_hostkey:
             raise ValueError(f"{self.name}: mode 'active' requires a pinned ssh_hostkey")
+        if self.config_source is ConfigSource.SSH and not (
+                self.ssh_hostkey and _HOSTKEY_RE.match(" ".join(self.ssh_hostkey.split()))):
+            raise ValueError(f"{self.name}: config_source 'ssh' requires a pinned ssh_hostkey: "
+                             "an OpenSSH public key line such as 'ssh-ed25519 AAAA...' "
+                             "(ssh-keyscan output without the host name)")
+        if self.config_source is ConfigSource.SSH and self.ssh_hostkey:
+            # The regex accepts any Base64; parse the key as the daemon will, so a damaged
+            # edit is refused here instead of stopping collection at startup.
+            from scalar.transport.ssh import SshError, parse_hostkey  # asyncssh: loaded only here
+
+            try:
+                parse_hostkey(self.ssh_hostkey)
+            except SshError:
+                raise ValueError(f"{self.name}: ssh_hostkey is not a valid public key (damaged "
+                                 "or incomplete; copy the ssh-keyscan line again)") from None
+        if self.config_source is ConfigSource.NITRO and not self.nitro:
+            raise ValueError(f"{self.name}: config_source 'nitro' requires nitro: true; "
+                             "choose dropfolder or ssh to run without NITRO")
         return self
+
+    def source_summary(self) -> dict[str, object]:
+        """What each kind of data is collected from (status, dashboard, /api/v1)."""
+        return {
+            "config": str(self.config_source),
+            "nitro": self.nitro,
+            "firmware": ("nitro" if self.nitro else
+                         "ssh" if self.config_source is ConfigSource.SSH else "config header"),
+            "features": "nitro" if self.nitro else "config",
+            "fim": self.nitro,
+            "log_pulls": self.nitro,
+        }
 
 
 class HaPair(_Strict):
@@ -257,6 +338,8 @@ class Paths(_Strict):
     vault: Path = Path("/var/lib/scalar/vault")
     sealed_vault_key: Path = Path("/etc/credstore.encrypted/scalar.vault-key")
     control_socket: Path = Path("/run/scalar/control.sock")
+    # Root of the read-only drop folder: <dropfolder>/<device name>/ (collect/dropfolder.py).
+    dropfolder: Path = Path("/var/lib/scalar-drop")
 
 
 class Config(_Strict):
@@ -331,15 +414,32 @@ class Config(_Strict):
     def fim_ref(self, d: Device) -> str:
         return d.fim.credential or self.defaults.fim.credential
 
+    def ssh_ref(self, d: Device) -> str:
+        return d.ssh_credential or self.defaults.ssh_credential
+
+    def dropfolder_path(self, d: Device) -> Path:
+        return d.dropfolder.path or self.paths.dropfolder / d.name
+
+    def dropfolder_stale_hours(self, d: Device) -> int:
+        return d.dropfolder.stale_after_hours or self.defaults.dropfolder.stale_after_hours
+
     def credential_users(self) -> dict[str, list[str]]:
         """credential ref -> device names that use it."""
         out: dict[str, list[str]] = {}
+
+        def add(ref: str, name: str) -> None:
+            if name not in out.setdefault(ref, []):
+                out[ref].append(name)
+
         for d in self.devices:
-            out.setdefault(self.nitro_ref(d), []).append(d.name)
+            if d.nitro:
+                add(self.nitro_ref(d), d.name)
+            if d.config_source is ConfigSource.SSH:
+                add(self.ssh_ref(d), d.name)
             if d.mode is DeviceMode.ACTIVE:
-                out.setdefault(self.sweep_ref(d), []).append(d.name)
-            if d.fim.enabled and d.name not in out.setdefault(self.fim_ref(d), []):
-                out[self.fim_ref(d)].append(d.name)
+                add(self.sweep_ref(d), d.name)
+            if d.fim.enabled and d.nitro:
+                add(self.fim_ref(d), d.name)
         return out
 
 

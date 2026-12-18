@@ -148,7 +148,56 @@ const AdminUI = (() => {
     if (!isAdmin()) return empty("Administrator access required", "Your account cannot manage users.", "lock-keyhole");
     const data = await call("users.list");
     const rows = data.items.map((user) => element("tr", {}, [element("td", { text: user.name }), element("td", {}, [badge(user.role)]), element("td", {}, [badge(user.enabled ? "online" : "disabled")]), element("td", { class: "row-actions" }, [iconButton("user-pen", `Edit user ${user.name}`, () => userForm(user), state.session.demo), iconButton("trash-2", `Delete user ${user.name}`, () => confirmAction("Delete user?", `Delete ${user.name} and revoke their sessions?`, async () => { await call("users.delete", { name: user.name }); toast("User deleted"); loadView(); }, "Delete user", true), state.session.demo || user.name === state.session.username)])]));
-    return element("div", {}, [heading("Users", "Web accounts and access roles", [primary("Add user", "user-plus", () => userForm(), state.session.demo)]), table(["Username", "Role", "Status", "Actions"], rows)]);
+    return element("div", {}, [heading("Users", "Web accounts and access roles", [primary("Add user", "user-plus", () => userForm(), state.session.demo)]), table(["Username", "Role", "Status", "Actions"], rows), await tokenSection(true)]);
+  }
+
+  // API tokens. Platform tokens belong to SCALAR (administrators manage them; they survive
+  // staff changes). Personal tokens belong to one account and stop working when it is
+  // disabled or deleted. Token values are shown once, at creation.
+  async function tokenSection(admin) {
+    const listAction = admin ? "tokens.list" : "account.tokens";
+    const revokeAction = admin ? "tokens.revoke" : "account.tokens.revoke";
+    const create = admin
+      ? primary("Create platform token", "key-round", () => tokenForm("tokens.create", true), state.session.demo)
+      : primary("Create personal token", "key-round", () => tokenForm("account.tokens.create", false), state.session.demo);
+    const note = element("p", { class: "table-note", text: admin
+      ? "Platform tokens are owned by SCALAR, not a person: use them for SIEM, SOAR and monitoring integrations. Personal tokens belong to one user and stop working when that user is disabled or deleted. All tokens are read-only."
+      : `Personal tokens act as you through the read-only API at ${location.origin}/api/v1. They stop working if your account is disabled or deleted, and never exceed your current role.` });
+    let data;
+    try { data = await call(listAction); }
+    catch (error) { return section(admin ? "API tokens" : "My API tokens", [note, errorBox(error)], create); }
+    const rows = data.items.map((token) => element("tr", {}, [
+      element("td", {}, [element("strong", { text: token.name }), element("span", { class: "record-subtitle", text: token.kind === "personal" ? `Personal / ${token.owner}` : "Platform" })]),
+      element("td", {}, [badge(token.role, "info")]),
+      element("td", {}, [token.expired ? badge("expired", "high") : badge("active", "online")]),
+      element("td", { class: "nowrap", text: stamp(token.expires_at) }),
+      element("td", { text: `${stamp(token.created_at)} by ${token.created_by || "CLI"}` }),
+      element("td", { class: "row-actions" }, [iconButton("trash-2", `Revoke token ${token.name}`, () => confirmAction("Revoke API token?", `Revoke ${token.name}? Requests using it fail immediately.`, async () => { await call(revokeAction, { name: token.name }); toast("Token revoked"); loadView(); }, "Revoke token", true), state.session.demo)]),
+    ]));
+    const body = rows.length ? table(["Token", "Role", "Status", "Expires", "Created", "Actions"], rows) : empty("No API tokens", admin ? "Create a platform token for an integration, or let users create personal tokens from My account." : "Create a token to call the API from scripts.", "key-round");
+    return section(admin ? "API tokens" : "My API tokens", [note, body], create);
+  }
+
+  function tokenForm(action, platform) {
+    const name = field("Token name", "text", "", { required: true, maxLength: 40, pattern: "[a-z0-9][a-z0-9-]{0,39}" });
+    const roles = state.session.role === "viewer" && !platform ? [["viewer", "Viewer: telemetry, findings, events, ns.conf"]] : [["viewer", "Viewer: telemetry, findings, events, ns.conf"], ["operator", "Operator: also raw logs and hunts"]];
+    const role = field("Access", "select", "viewer", { choices: roles });
+    const days = field("Expires after (days)", "number", "90", { required: true, min: 1, max: 365, step: 1 });
+    const hint = element("p", { class: "table-note", text: "Lower-case letters, digits and hyphens. Name it after where it is used, for example siem-export." });
+    dialog(platform ? "Create platform token" : "Create personal token", [name.wrapper, hint, role.wrapper, days.wrapper], "Create token", async () => {
+      const result = await call(action, { name: name.value(), role: role.value(), days: Number(days.value()) });
+      loadView();
+      showToken(result);
+    });
+  }
+
+  function showToken(result) {
+    const value = field("Token", "text", result.token, {});
+    value.input.readOnly = true;
+    value.input.classList.add("mono");
+    const copy = element("button", { type: "button", class: "secondary-button", onclick: async () => { try { await navigator.clipboard.writeText(result.token); toast("Token copied"); } catch { value.input.select(); toast("Select the token and copy it"); } } }, [icon("copy"), "Copy token"]);
+    const example = element("pre", { text: `curl -H "Authorization: Bearer $SCALAR_TOKEN" ${location.origin}/api/v1/status` });
+    dialog(`Token ${result.name} created`, [notice("Copy this token now. It is not stored and cannot be shown again."), value.wrapper, copy, element("p", { class: "table-note", text: `${human(result.role)} access, expires ${stamp(result.expires_at)}. Example:` }), example], "Done", async () => { value.input.value = ""; }, { wide: true, onClose: () => { value.input.value = ""; } });
   }
 
   function userForm(user = null) {
@@ -218,16 +267,18 @@ const AdminUI = (() => {
     catch { deviceCredentials = { items: [], error: "Stored credentials are unavailable. Check vault and daemon status." }; }
   }
 
-  function credentialSelector(value, path, redraw, disabled) {
-    const credentials = deviceCredentials.items.filter((credential) => credential.has_password !== false);
-    const defaultRef = settingsDraft.document.defaults.nitro_credential;
+  function credentialSelector(value, path, redraw, disabled, defaultKey = "nitro_credential", label = "Stored credential") {
+    // NITRO logs in with a password only; the SSH account may use a key instead.
+    const ssh = defaultKey === "ssh_credential";
+    const credentials = deviceCredentials.items.filter((credential) => credential.has_password !== false || (ssh && credential.has_ssh_key));
+    const defaultRef = settingsDraft.document.defaults[defaultKey];
     const inherited = credentials.find((credential) => `local:${credential.name}` === defaultRef);
     const defaultLabel = inherited ? `${inherited.name} (${inherited.username})` : `${defaultRef} - not available`;
     const choices = [["", `Use default: ${defaultLabel}`], ...credentials.map((credential) => [
       `local:${credential.name}`, `${credential.name} (${credential.username})`
     ])];
     if (value && !choices.some(([reference]) => reference === value)) choices.push([value, `${value} - not available`]);
-    const input = field("Stored credential", "select", value || "", {
+    const input = field(label, "select", value || "", {
       disabled: disabled || !!deviceCredentials.error, choices
     });
     input.input.addEventListener("change", () => assign(path, input.value() || null));
@@ -262,10 +313,41 @@ const AdminUI = (() => {
     pin.input.addEventListener("input", () => assign([...path, "spki_pin"], pin.value().trim() || null));
     pinning.input.addEventListener("change", () => { assign([...path, "spki_pinning"], pinning.value()); updateTlsFields(); });
     ca.input.addEventListener("input", () => assign([...path, "ca_bundle"], ca.value().trim() || null));
+    const sourceChoices = [["nitro", "NITRO (HTTPS API)"], ["ssh", "SSH, read-only show commands"], ["dropfolder", "Drop folder (backup tooling)"]];
+    const configSource = device.config_source || "nitro";
+    const sourceField = field("Configuration source", "select", configSource, { disabled, choices: sourceChoices });
+    const nitroField = field("Use NITRO (firmware, feature detection, FIM, log pulls)", "checkbox", device.nitro !== false, { disabled: disabled || configSource === "nitro" });
+    sourceField.input.addEventListener("change", () => {
+      assign([...path, "config_source"], sourceField.value());
+      if (sourceField.value() === "nitro") assign([...path, "nitro"], true);
+      redraw();
+    });
+    nitroField.input.addEventListener("change", () => { assign([...path, "nitro"], nitroField.value()); redraw(); });
+    const nitroOn = configSource === "nitro" || device.nitro !== false;
+    for (const wrapper of [pinning.wrapper, pin.wrapper, ca.wrapper]) if (!nitroOn) wrapper.hidden = true;
+    const sourceFields = [];
+    if (configSource === "ssh") {
+      const hostkey = field("Pinned SSH host key (ssh-keyscan line without the host)", "text", device.ssh_hostkey || "", { disabled, required: true });
+      hostkey.input.placeholder = "ssh-ed25519 AAAA...";
+      hostkey.input.addEventListener("input", () => assign([...path, "ssh_hostkey"], hostkey.value().trim() || null));
+      sourceFields.push(credentialSelector(device.ssh_credential, [...path, "ssh_credential"], redraw, disabled, "ssh_credential", "SSH credential"), hostkey.wrapper);
+    }
+    if (configSource === "dropfolder") {
+      const dropRoot = settingsDraft.document.paths?.dropfolder || "/var/lib/scalar-drop";
+      const folder = field("Drop folder (host-managed path)", "text", device.dropfolder?.path || "", { disabled });
+      folder.input.placeholder = `${dropRoot}/${device.name || "<device name>"}`;
+      folder.input.addEventListener("input", () => assign([...path, "dropfolder"], { ...(device.dropfolder || {}), path: folder.value().trim() || null }));
+      const staleHours = field("Alert when no new file for (hours)", "number", device.dropfolder?.stale_after_hours ?? "", { disabled, min: 1, max: 744 });
+      staleHours.input.placeholder = String(settingsDraft.document.defaults.dropfolder?.stale_after_hours ?? 26);
+      staleHours.input.addEventListener("input", () => assign([...path, "dropfolder"], { ...(device.dropfolder || {}), stale_after_hours: staleHours.value() ? Number(staleHours.value()) : null }));
+      sourceFields.push(folder.wrapper, staleHours.wrapper);
+    }
     const basics = element("div", { class: "settings-fields" }, [
-      name.wrapper, address.wrapper, credentialSelector(device.nitro_credential, [...path, "nitro_credential"], redraw, disabled), pinning.wrapper, pin.wrapper, ca.wrapper
+      name.wrapper, address.wrapper, sourceField.wrapper, nitroField.wrapper, ...sourceFields,
+      ...(nitroOn ? [credentialSelector(device.nitro_credential, [...path, "nitro_credential"], redraw, disabled)] : []), pinning.wrapper, pin.wrapper, ca.wrapper
     ]);
-    const advancedKeys = ["nitro_port", "firmware_variant", "syslog_sources", "timezone", "date_format"];
+    if (!nitroOn) basics.append(element("p", { class: "table-note", text: "NITRO is off: file-integrity monitoring, appliance log pulls and live feature detection are not available for this device. Firmware comes from the configured source." }));
+    const advancedKeys = [...(nitroOn ? ["nitro_port"] : []), ...(configSource === "ssh" ? ["ssh_port"] : []), "firmware_variant", "syslog_sources", "timezone", "date_format"];
     const advanced = element("details", { class: "device-advanced" }, [
       element("summary", {}, [icon("settings-2"), "Advanced"]),
       element("div", { class: "settings-fields" }, advancedKeys.map((key) =>
@@ -273,7 +355,7 @@ const AdminUI = (() => {
     ]);
     const root = element("div", {}, [basics, advanced]);
     if (device.mode !== "observe") root.prepend(element("div", { class: "notice warning" }, [
-      "Active SSH collection is unavailable.",
+      "Active mode (SSH log pulls and host sweeps) is unavailable. For read-only SSH config collection choose the SSH configuration source.",
       element("button", { type: "button", class: "secondary-button", disabled,
         onclick: () => { assign([...path, "mode"], "observe"); redraw(); }, text: "Use read-only mode" })
     ]));
@@ -423,7 +505,7 @@ const AdminUI = (() => {
     const messages = element("div", { role: "alert" });
     const form = element("form", { class: "account-form" }, [current.wrapper, password.wrapper, confirmation.wrapper, messages, element("button", { type: "submit", class: "primary-button", disabled: state.session.demo }, [icon("key-round"), "Change password"])]);
     form.addEventListener("submit", async (event) => { event.preventDefault(); if (password.value() !== confirmation.value()) { messages.replaceChildren(notice("Passwords do not match", true)); return; } try { await call("account.password", { current_password: current.value(), password: password.value() }); showLogin(); toast("Password changed. Sign in again."); } catch (error) { messages.replaceChildren(errorBox(error)); } });
-    return element("div", {}, [heading("My account", `${state.session.username} / ${human(state.session.role)}`), form]);
+    return element("div", {}, [heading("My account", `${state.session.username} / ${human(state.session.role)}`), form, await tokenSection(false)]);
   }
 
   function huntResults(result, savedRun = null) {

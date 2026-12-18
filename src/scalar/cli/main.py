@@ -27,7 +27,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from scalar import __version__
 from scalar.appliance import device_snippet
+from scalar.collect.dropfolder import DropFolder, DropFolderError
 from scalar.collect.features import detect_features
+from scalar.collect.sources import config_reader, firmware, latest_config
 from scalar.config import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_EGRESS_SUBNET,
@@ -54,7 +56,7 @@ from scalar.detect.severity import Severity
 from scalar.notify.formats import to_ecs
 from scalar.parse.nsconf import config_lines, redact_config
 from scalar.parse.nslog import DateFormat, parse_line
-from scalar.parse.version import parse_version
+from scalar.parse.version import parse_version, version_from_config
 from scalar.redact import RedactingFilter, registry
 from scalar.rsyslog import nftables_conf, rsyslog_conf
 from scalar.runtime import Runtime, default_key_loader
@@ -73,6 +75,7 @@ from scalar.store.archive import RawArchive
 from scalar.store.database import Database
 from scalar.store.snapshots import FileSnapshotStore
 from scalar.transport.nitro import NitroError
+from scalar.transport.ssh import SshError
 from scalar.transport.tls import fetch_peer_cert
 
 app = typer.Typer(no_args_is_help=True, add_completion=False,
@@ -160,7 +163,73 @@ def web_user_set(username: str,
         _fail(str(exc))
     _chown_service(path, service_user)
     _chown_service(path.with_suffix(".lock"), service_user)
-    typer.echo(f"Web account {username!r} saved. Existing sessions for this user are invalidated.")
+    typer.echo(f"Web account {username!r} saved. "
+               "Existing sessions and personal API tokens for this user are invalidated.")
+
+
+@web_app.command("token-create")
+def web_token_create(
+    name: str,
+    role: Annotated[str, typer.Option(help="viewer (telemetry, findings, ns.conf) or operator "
+                                           "(adds raw logs and hunts)")] = "viewer",
+    days: Annotated[int, typer.Option(help="Lifetime in days (1-365)")] = 90,
+    service_user: Annotated[str, typer.Option()] = "scalar",
+) -> None:
+    """Create a read-only platform API token for /api/v1 (not tied to any user). It is printed
+    once and cannot be shown again. Users create personal tokens in the dashboard."""
+    from scalar.web.tokens import TokenError, create_token
+
+    if role not in ("viewer", "operator"):
+        _fail("--role must be viewer or operator; API tokens never carry the admin role")
+    path = _cfg().paths.state_dir / "api-tokens.json"
+    try:
+        value, token = create_token(path, name, "operator" if role == "operator" else "viewer",
+                                    days, created_by=_actor())
+    except TokenError as exc:
+        _fail(str(exc))
+    _chown_service(path, service_user)
+    _chown_service(path.with_suffix(".lock"), service_user)
+    typer.echo(f"API token {name!r} ({token.role}) expires {token.expires_at[:10]}. "
+               "Store it now; it is not shown again:", err=True)
+    typer.echo(value)
+
+
+@web_app.command("token-list")
+def web_token_list() -> None:
+    """List API tokens (names, roles and expiry; never the token values)."""
+    from datetime import UTC, datetime
+
+    from scalar.web.tokens import TokenError, load_tokens
+
+    try:
+        tokens = load_tokens(_cfg().paths.state_dir / "api-tokens.json")
+    except (OSError, ValueError, TokenError) as exc:
+        _fail(f"cannot read API tokens: {exc}")
+    if not tokens:
+        typer.echo("No API tokens.")
+        return
+    now = datetime.now(UTC)
+    for identity, token in sorted(tokens.items(), key=lambda item: item[1].name):
+        state = "EXPIRED" if token.expired(now) else "active"
+        kind = f"personal:{token.owner}" if token.kind == "personal" else "platform"
+        typer.echo(f"{token.name:<40} {kind:<24} {token.role:<9} {state:<8} "
+                   f"expires {token.expires_at[:10]}  id {identity}  "
+                   f"created {token.created_at[:10]} by {token.created_by}")
+
+
+@web_app.command("token-revoke")
+def web_token_revoke(name: str,
+                     service_user: Annotated[str, typer.Option()] = "scalar") -> None:
+    """Revoke any API token (platform or personal) by name; requests using it fail at once."""
+    from scalar.web.tokens import revoke_token
+
+    path = _cfg().paths.state_dir / "api-tokens.json"
+    revoked = revoke_token(path, name)
+    if path.with_suffix(".lock").exists():
+        _chown_service(path.with_suffix(".lock"), service_user)
+    if not revoked:
+        _fail(f"no API token named {name!r}")
+    typer.echo(f"API token {name!r} revoked.")
 
 
 @web_app.command("serve")
@@ -278,12 +347,22 @@ def config_show(
     device: str,
     drift: Annotated[bool, typer.Option(help="Show running-vs-saved differences")] = False,
 ) -> None:
-    """Fetch a device's running config over NITRO (redacted), or its unsaved changes."""
+    """Fetch a device's running config from its source (redacted), or its unsaved changes.
+    A drop-folder device shows its latest collected config; drift needs a live source."""
     rt = _runtime()
     d = _device(rt.cfg, device)
+    if d.config_source == "dropfolder":
+        if drift:
+            _fail(f"{d.name}: drift needs a live source (NITRO or SSH); drop-folder files are "
+                  "compared as they arrive")
+        text = latest_config(FileSnapshotStore(rt.cfg.paths.state_dir / "configs"), d.name)
+        if text is None:
+            _fail(f"{d.name}: nothing has been collected from the drop folder yet")
+        typer.echo(redact_config(text))
+        return
 
     async def run() -> None:
-        async with rt.nitro_client(d) as c:
+        async with config_reader(rt, d) as c:
             running = await c.running_config()
             if not drift:
                 typer.echo(redact_config(running))
@@ -576,24 +655,37 @@ def cred_rm(name: str, yes: Annotated[bool, typer.Option("--yes")] = False) -> N
 
 @cred_app.command("test")
 def cred_test(name: str) -> None:
-    """Log in with a credential on every device that uses it (NITRO, read-only)."""
+    """Log in with a credential on every device that uses it (NITRO or SSH, read-only)."""
     rt = _runtime()
     ref = f"local:{name}"
     devices = [rt.cfg.device(n) for n in rt.cfg.credential_users().get(ref, [])
-               if ref in (rt.cfg.nitro_ref(rt.cfg.device(n)), rt.cfg.fim_ref(rt.cfg.device(n)))]
+               if ref in (rt.cfg.nitro_ref(rt.cfg.device(n)), rt.cfg.fim_ref(rt.cfg.device(n)),
+                          rt.cfg.ssh_ref(rt.cfg.device(n)))]
     if not devices:
-        _fail(f"no device uses {ref} for NITRO (SSH credentials are tested by `probe`)")
+        _fail(f"no device uses {ref} for NITRO or SSH config collection")
 
     async def run() -> int:
         bad = 0
         for d in devices:
-            try:
-                async with rt.nitro_client(d, credential=ref) as c:
-                    v = await c.version_string()
-                typer.echo(f"OK    {d.name:<20} {v}")
-            except (NitroError, OSError, CredentialError) as exc:
-                bad += 1
-                typer.echo(f"FAIL  {d.name:<20} {exc}")
+            # Every transport that uses this reference on the device, reported separately.
+            transports = []
+            if d.config_source == "ssh" and ref == rt.cfg.ssh_ref(d):
+                transports.append("ssh")
+            if d.nitro and ref in (rt.cfg.nitro_ref(d), rt.cfg.fim_ref(d)):
+                transports.append("nitro")
+            for transport in transports:
+                label = f"{d.name} ({transport})"
+                try:
+                    if transport == "ssh":
+                        async with rt.ssh_client(d) as ssh:
+                            v = await ssh.version_string()
+                    else:
+                        async with rt.nitro_client(d, credential=ref) as c:
+                            v = await c.version_string()
+                    typer.echo(f"OK    {label:<28} {v}")
+                except (NitroError, SshError, OSError, CredentialError) as exc:
+                    bad += 1
+                    typer.echo(f"FAIL  {label:<28} {exc}")
         return bad
 
     if _run_async(run()):
@@ -748,11 +840,22 @@ def device_pin(host: str, port: Annotated[int, typer.Option()] = 443,
 
 @device_app.command("test")
 def device_test(device: str) -> None:
-    """NITRO login and version check for one device."""
+    """Login and version check for one device over its source (NITRO or SSH)."""
     rt = _runtime()
     d = _device(rt.cfg, device)
 
     async def run() -> None:
+        if d.config_source == "ssh":
+            async with rt.ssh_client(d) as ssh:
+                typer.echo(await ssh.version_string())
+                state = await ssh.config_state()
+                typer.echo(f"last config change: {state.get('lastconfigchangedtime') or '?'}; "
+                           f"last save: {state.get('lastconfigsavetime') or '?'}")
+        if not d.nitro:
+            if d.config_source == "dropfolder":
+                typer.echo(f"{d.name}: drop-folder device with NITRO off; "
+                           "check it with `scalar probe`")
+            return
         async with rt.nitro_client(d) as c:
             typer.echo(await c.version_string())
             state = await c.config_state()
@@ -768,22 +871,57 @@ def device_test(device: str) -> None:
 
 @app.command()
 def probe(device: str) -> None:
-    """Read-only NITRO readiness check; does not enable SSH or change the appliance."""
+    """Read-only readiness check of a device's configured sources; changes nothing."""
     rt = _runtime()
     target = _device(rt.cfg, device)
 
     async def run() -> None:
+        if target.config_source == "dropfolder":
+            folder = DropFolder(rt.cfg.dropfolder_path(target),
+                                max_bytes=rt.cfg.defaults.dropfolder.max_bytes,
+                                settle_seconds=rt.cfg.defaults.dropfolder.settle_seconds)
+            try:
+                scan = folder.scan()
+            except DropFolderError as exc:
+                _fail(str(exc))
+            typer.echo(f"Drop folder {folder.path}: {len(scan.ready)} file(s) ready, "
+                       f"{len(scan.waiting)} still being written")
+            for item in scan.rejected:
+                typer.echo(f"  refused {item.name}: {item.reason}")
+            if scan.ready:
+                newest = scan.ready[-1]
+                try:
+                    text = folder.read(newest)
+                except (ValueError, OSError) as exc:
+                    _fail(f"{newest.name}: {exc}")
+                header = version_from_config(text, target.firmware_variant)
+                typer.echo(f"Newest {newest.kind} config {newest.name}: firmware {header}")
+        elif target.config_source == "ssh":
+            async with rt.ssh_client(target) as ssh:
+                version = await ssh.version_string()
+                await ssh.config_state()
+                running = await ssh.running_config()
+                saved = await ssh.saved_config()
+            typer.echo(f"OK {target.name} (SSH): {version}")
+            typer.echo("Running/saved configuration readable "
+                       f"({len(running)} / {len(saved)} characters)")
+        if not target.nitro:
+            typer.echo("NITRO is off for this device: no live feature detection, "
+                       "file-integrity monitoring or log pulls.")
+            return
         async with rt.nitro_client(target) as client:
             version = await client.version_string()
             await client.config_state()
-            running = await client.running_config()
-            saved = await client.saved_config()
+            if target.config_source == "nitro":
+                running = await client.running_config()
+                saved = await client.saved_config()
             await client.ha_nodes()
             await detect_features(client)
-        typer.echo(f"OK {target.name}: {version}")
-        typer.echo("Running/saved configuration readable "
-               f"({len(running)} / {len(saved)} characters)")
-        typer.echo("NITRO observe-mode checks passed. SSH collection is not enabled.")
+        typer.echo(f"OK {target.name} (NITRO): {version}")
+        if target.config_source == "nitro":
+            typer.echo("Running/saved configuration readable "
+                       f"({len(running)} / {len(saved)} characters)")
+        typer.echo("Read-only NITRO checks passed.")
 
     _run_async(run())
 
@@ -809,16 +947,16 @@ def exposure(
     else:
         rt = _runtime()
         targets = [_device(rt.cfg, n) for n in device] if device else rt.cfg.devices
+        store = (FileSnapshotStore(rt.cfg.paths.state_dir / "configs")
+                 if any(not d.nitro for d in targets) else None)
 
         async def run() -> None:
             nonlocal failed
             for d in targets:
                 try:
-                    async with rt.nitro_client(d) as c:
-                        v = parse_version(await c.version_string(), d.firmware_variant)
-                        feats = await detect_features(c)
-                    reports.append(assess(d.name, v, feats, data))
-                except (NitroError, OSError, CredentialError, ValueError) as exc:
+                    found = await firmware(rt, cast(FileSnapshotStore, store), d)
+                    reports.append(assess(d.name, found.version, found.features, data))
+                except (NitroError, SshError, OSError, CredentialError, ValueError) as exc:
                     failed += 1
                     typer.echo(f"{d.name}: cannot assess: {exc}", err=True)
 
@@ -998,11 +1136,14 @@ def status(as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
         for warning in doc.get("warnings", []):
             typer.echo(f"Warning: {warning}")
         for name, health in doc.get("devices", {}).items():
-            nitro = health["nitro"]
+            # Config-collection health; a daemon from before per-device sources wrote it
+            # under "nitro" only.
+            polled = health.get("config") or health.get("nitro") or {}
             feed = health["syslog"]
-            typer.echo(f"{name}: last poll={nitro['last_ok'] or 'never'}; "
-                       f"failures={nitro['failures']}; syslog={feed['last_received'] or 'never'}; "
-                       f"lines={feed['lines']}")
+            source = (health.get("source") or {}).get("config", "nitro")
+            typer.echo(f"{name}: source={source}; last poll={polled.get('last_ok') or 'never'}; "
+                       f"failures={polled.get('failures', 0)}; "
+                       f"syslog={feed['last_received'] or 'never'}; lines={feed['lines']}")
             if feed.get("missing_sources"):
                 typer.echo(f"  log sources never received: {', '.join(feed['missing_sources'])}")
             posture = (health.get("exposure") or {}).get("posture")
@@ -1173,7 +1314,7 @@ def _run_async(coro: Any) -> Any:
         return asyncio.run(coro)
     except KeyError as exc:
         _fail(str(exc))
-    except (NitroError, CredentialError, OSError, ValueError) as exc:
+    except (NitroError, SshError, CredentialError, OSError, ValueError) as exc:
         _fail(str(exc))
 
 

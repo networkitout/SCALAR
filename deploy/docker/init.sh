@@ -14,9 +14,13 @@ install -d -o "$SYSLOG" -g "$APP" -m 0770 /var/log/scalar/syslog
 install -d -o "$SYSLOG" -g "$APP" -m 0770 /var/spool/rsyslog
 install -d -o "$APP" -g "$APP" -m 0750 /etc/scalar
 
+# PostgreSQL first-run scripts, refreshed from the image every run (postgres reads them).
+install -d -m 0755 /docker-entrypoint-initdb.d
+install -m 0755 /opt/scalar/initdb/*.sh /docker-entrypoint-initdb.d/
+
 if [ ! -e /etc/scalar/config.yaml ]; then
     install -o "$APP" -g "$APP" -m 0640 /opt/scalar/config.docker.yaml /etc/scalar/config.yaml
-    echo "init: wrote config.yaml from the Docker example; edit it before adding devices"
+    echo "init: wrote config.yaml (no appliances or notification destinations yet)"
 fi
 
 # Readable inside the containers that mount these volumes (db and the scalar services
