@@ -246,3 +246,73 @@ async def test_a_kind_seen_for_the_first_time_starts_from_its_newest_file(tmp_pa
     assert await c.collect(sink, NOW) == 1
     history = c.poller.store.history("ns-gw-01", "running")
     assert [snapshot.meta["file_name"] for snapshot in history] == ["running.2.txt"]
+
+
+async def test_truncated_file_is_refused_and_a_replacement_is_collected(tmp_path: Path, folder: Path) -> None:
+    drop(folder, "ns.conf", BASE)
+    c, sink = collector(tmp_path, folder), Sink()
+    await c.collect(sink, NOW)
+    later = NOW + timedelta(hours=1)
+    drop(folder, "ns.conf.1", BASE + 'add authentication ldapAction ad -ldapBindDnPassword "secr',
+         now=later)
+    await c.collect(sink, later)
+    refused = c.status["rejected"]
+    assert refused and "line 5 cannot be parsed" in refused[0]["reason"]
+    assert "secr" not in str(refused)
+    drop(folder, "ns.conf.2", BASE + "add system user evil 0123456789abcdef0123 -encrypted\n",
+         now=later + timedelta(minutes=5))
+    await c.collect(sink, later + timedelta(minutes=5))
+    assert "management-user-added" in {finding.rule_id for finding in sink.findings}
+
+
+async def test_every_file_is_evaluated_when_a_job_replaces_all_files(tmp_path: Path, folder: Path) -> None:
+    drop(folder, "ns.conf", BASE)
+    c, sink = collector(tmp_path, folder), Sink()
+    await c.collect(sink, NOW)
+    (folder / "ns.conf").unlink()
+    later = NOW + timedelta(hours=1)
+    drop(folder, "a.conf", BASE + "add system user evil 0123456789abcdef0123 -encrypted\n",
+         now=later, age=3700)
+    drop(folder, "b.conf", BASE, now=later)
+    await c.collect(sink, later)
+    assert "management-user-added" in {finding.rule_id for finding in sink.findings}
+    assert len(c.poller.store.history("ns-gw-01", "saved")) == 3
+
+
+async def test_unreadable_file_is_retried_once_readable(tmp_path: Path, folder: Path) -> None:
+    drop(folder, "ns.conf", BASE)
+    c, sink = collector(tmp_path, folder), Sink()
+    await c.collect(sink, NOW)
+    later = NOW + timedelta(hours=1)
+    path = folder / "ns.conf.1"
+    drop(folder, path.name, BASE + "set ns hostName renamed\n", now=later)
+    real_read = c.folder.read
+    broken = {"on": True}
+
+    def read(item):  # type: ignore[no-untyped-def]
+        if broken["on"]:
+            raise PermissionError(13, "Permission denied")
+        return real_read(item)
+
+    c.folder.read = read  # type: ignore[method-assign]
+    await c.collect(sink, later)
+    assert "cannot be read" in c.status["rejected"][0]["reason"]
+    broken["on"] = False
+    assert await c.collect(sink, later) == 1
+    assert c.status["rejected"] == []
+
+
+async def test_firmware_only_upgrade_is_stored_without_a_change_finding(tmp_path: Path, folder: Path) -> None:
+    drop(folder, "ns.conf", BASE)
+    c, sink = collector(tmp_path, folder), Sink()
+    await c.collect(sink, NOW)
+    later = NOW + timedelta(hours=1)
+    drop(folder, "ns.conf.1", BASE.replace("Build 73.37", "Build 73.46"), now=later)
+    await c.collect(sink, later)
+    from scalar.collect.sources import latest_config
+    assert str(version_from_config(latest_config(c.poller.store, "ns-gw-01") or "")) == "14.1 73.46"
+    assert not [f for f in sink.findings if f.rule_id.startswith("config-")]
+
+
+def test_ipv6_lb_vserver_address_is_a_feature_gate() -> None:
+    assert features_from_config(BASE + "add lb vserver v6 HTTP 2001:db8::5 80\n").ipv6_lb is True

@@ -75,6 +75,17 @@ class _Audit:
     unavailable_since: datetime | None = None
 
 
+def _header(text: str) -> str:
+    """The "#NS<release> Build <build>" line of a config, or ""."""
+    for line in text.splitlines()[:20]:
+        line = line.strip()
+        if line.startswith("#NS"):
+            return line[:120]
+        if line and not line.startswith("#"):
+            break
+    return ""
+
+
 def _norm(text: str) -> tuple[list[str], str]:
     lines = config_lines(text)
     return lines, hashlib.sha256("\n".join(sorted(lines)).encode("utf-8", "replace")).hexdigest()
@@ -138,6 +149,21 @@ class ConfigPoller:
         if file := inflight.get("marker", {}).get("file"):
             keys.add(file)  # being processed: tick() resumes it
         return keys
+
+    def baselined_kinds(self, folder: str) -> set[str]:
+        """Kinds (running, saved) that already have a baseline from this drop folder. Kept
+        apart from the pruned file keys; a different folder starts over."""
+        state = self.store.get_state(self.device)
+        if state.get("baseline_folder") != folder:
+            return set()
+        return set(state.get("baselined_kinds", []))
+
+    def mark_baselined(self, kind: str, folder: str) -> None:
+        state = self.store.get_state(self.device)
+        kinds = (set(state.get("baselined_kinds", []))
+                 if state.get("baseline_folder") == folder else set())
+        state.update(baseline_folder=folder, baselined_kinds=sorted(kinds | {kind}))
+        self.store.set_state(self.device, state)
 
     def prune_ingested(self, present: set[str]) -> None:
         """Forget ingested keys of files no longer in the folder (bounds the state)."""
@@ -236,9 +262,14 @@ class ConfigPoller:
             if text is None:
                 continue
             lines, norm = _norm(text)
+            header = _header(text)
             changed = prev is None or prev.meta.get("norm") != norm
-            snap = (self.store.put(self.device, kind, text, {"norm": norm, **meta_marker},
-                                   now)[0] if changed else prev)
+            # A firmware upgrade changes only the "#NS<release> Build" comment, which the norm
+            # ignores: keep that snapshot (firmware is read from it) without a change finding.
+            upgraded = prev is not None and prev.meta.get("header", header) != header
+            snap = (self.store.put(self.device, kind, text,
+                                   {"norm": norm, "header": header, **meta_marker},
+                                   now)[0] if changed or upgraded else prev)
             assert snap is not None
             captured[kind] = (lines, norm, changed, snap, prev)
 

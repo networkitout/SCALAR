@@ -528,3 +528,23 @@ def test_bootstrap_escrow_failure_leaves_nothing(cfg_path: Path, docker_key: Pat
     r = runner.invoke(cli.app, ["--config", str(cfg_path), "bootstrap", "--escrow-out",
                                 str(cfg_path.parent / "escrow.json")])
     assert r.exit_code == 0, r.output
+
+
+def test_status_text_handles_devices_without_nitro(cfg_path: Path,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    document = yaml.safe_load(cfg_path.read_text())
+    document["paths"]["state_dir"] = str(cfg_path.parent)
+    cfg_path.write_text(yaml.safe_dump(document))
+    database = Database(create_engine(f"sqlite:///{cfg_path.parent / 'index.db'}"))
+    database.initialize()
+    monkeypatch.setattr(cli, "_database", lambda cfg: database)
+    (cfg_path.parent / "status.json").write_text(json.dumps({
+        "state": "healthy", "updated_at": datetime.now(UTC).isoformat(), "warnings": [],
+        "devices": {"ns-gw-01": {
+            "source": {"config": "dropfolder", "nitro": False, "health": "ok"},
+            "config": {"last_ok": "2026-12-18T10:00:00+00:00", "failures": 0},
+            "nitro": {"enabled": False, "reason": "not available for this source"},
+            "syslog": {"last_received": None, "lines": 0}}}}))
+    result = runner.invoke(cli.app, ["--config", str(cfg_path), "status"])
+    assert result.exit_code == 0, result.output
+    assert "source=dropfolder; last poll=2026-12-18T10:00:00+00:00; failures=0" in result.output

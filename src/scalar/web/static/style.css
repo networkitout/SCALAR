@@ -161,7 +161,7 @@ tbody tr:hover { background: var(--bg-card-hover); }
 .badge svg { width: 11px; height: 11px; }
 .badge.critical { color: var(--critical); background: var(--critical-bg); border-color: var(--critical-border); }
 .badge.high { color: var(--high); background: var(--high-bg); border-color: var(--high-border); }
-.badge.medium, .badge.unmonitored, .badge.pending { color: var(--medium); background: var(--medium-bg); border-color: var(--medium-border); }
+.badge.medium, .badge.unmonitored, .badge.stale, .badge.pending { color: var(--medium); background: var(--medium-bg); border-color: var(--medium-border); }
 .badge.low { color: var(--low); background: var(--low-bg); border-color: var(--low-border); }
 .badge.online, .badge.delivered { color: var(--success); background: var(--success-soft); border-color: var(--success-border); }
 .badge.info { color: var(--link); background: var(--link-soft); border-color: var(--accent-border); }

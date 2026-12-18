@@ -34,7 +34,7 @@ from typing import Any, Literal
 
 from scalar.collect.config_poller import ConfigPoller
 from scalar.detect.findings import Finding
-from scalar.parse.nsconf import VERBS
+from scalar.parse.nsconf import VERBS, NsConfParseError, parse_command
 
 log = logging.getLogger(__name__)
 
@@ -236,6 +236,14 @@ class DropFolder:
         text = normalize(data.decode("utf-8", "surrogateescape"))
         if not looks_like_nsconf(text):
             raise ValueError("does not look like an ns.conf (no '#NS' header or CLI commands)")
+        for number, line in enumerate(text.splitlines(), 1):
+            try:
+                parse_command(line)
+            except NsConfParseError:
+                # A truncated copy often ends inside a quoted string. The line itself is not
+                # echoed: it may hold a secret.
+                raise ValueError(f"malformed ns.conf: line {number} cannot be parsed "
+                                 "(truncated copy?)") from None
         return text
 
 
@@ -265,6 +273,7 @@ class DropFolderCollector:
     batch: int = 20
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     rejected: dict[str, Rejected] = field(default_factory=dict)  # file key -> why
+    _unreadable: dict[str, Rejected] = field(default_factory=dict)  # I/O errors, retried
     status: dict[str, Any] = field(default_factory=dict)
 
     async def collect(self, emit: Emit, now: datetime | None = None) -> int:
@@ -280,11 +289,14 @@ class DropFolderCollector:
         new = [item for item in scan.ready if item.key not in seen
                and item.key not in self.rejected]
         count = 0
-        seen_kinds = {key.split("|", 1)[0] for key in seen}
+        folder = str(self.folder.path)
+        seen_kinds = await asyncio.to_thread(self.poller.baselined_kinds, folder)
         if first := [item for item in new if item.kind not in seen_kinds]:
-            # First sight of this kind of file in the folder (a new folder, a switch from
+            # First sight of this kind of file in this folder (a new folder, a switch from
             # another source, running dumps added later): only the newest readable file is
             # ingested and older ones are marked seen, so history is not replayed as findings.
+            # Which kinds have a baseline is kept apart from the pruned file keys, so a job
+            # that replaces every file still has each new file evaluated.
             newest_first: dict[str, list[DropFile]] = {}
             for item in reversed(first):
                 newest_first.setdefault(item.kind, []).append(item)
@@ -300,6 +312,7 @@ class DropFolderCollector:
                                  "seen", self.device, item.name, len(older))
                         await asyncio.to_thread(self.poller.mark_ingested, older)
                     await self._ingest(item, text, emit, now)
+                    await asyncio.to_thread(self.poller.mark_baselined, item.kind, folder)
                     count += 1
                     break
             new = [item for item in new if item.kind in seen_kinds]
@@ -308,8 +321,9 @@ class DropFolderCollector:
             if isinstance(text, str):
                 await self._ingest(item, text, emit, now)
                 count += 1
-        while len(self.rejected) > REJECTED_LIMIT:
-            self.rejected.pop(next(iter(self.rejected)))
+        for cache in (self.rejected, self._unreadable):
+            while len(cache) > REJECTED_LIMIT:
+                cache.pop(next(iter(cache)))
         state = await asyncio.to_thread(self.poller.store.get_state, self.device)
         last = state.get("last_ingest")
         last_at = datetime.fromisoformat(last) if last else None
@@ -326,7 +340,8 @@ class DropFolderCollector:
             "waiting": scan.waiting,
             "backlog": max(0, len(new) - self.batch),
             "rejected": [{"name": item.name, "reason": item.reason}
-                         for item in [*scan.rejected, *self.rejected.values()]][-REJECTED_LIMIT:],
+                         for item in [*scan.rejected, *self.rejected.values(),
+                                      *self._unreadable.values()]][-REJECTED_LIMIT:],
         }
         return count
 
@@ -334,14 +349,23 @@ class DropFolderCollector:
         """The text; None when refused (remembered, reported once); False when the file
         changed since it was listed."""
         try:
-            return await asyncio.to_thread(self.folder.read, item)
+            text = await asyncio.to_thread(self.folder.read, item)
         except FileChangedError:
             return False
-        except (ValueError, OSError) as exc:
-            reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
-            log.warning("%s: refusing drop-folder file %s: %s", self.device, item.name, reason)
-            self.rejected[item.key] = Rejected(item.name, reason)
+        except OSError as exc:
+            # Possibly temporary (permissions being fixed): retried on every pass, logged once.
+            reason = exc.strerror or type(exc).__name__
+            if item.key not in self._unreadable:
+                log.warning("%s: cannot read drop-folder file %s: %s", self.device, item.name,
+                            reason)
+            self._unreadable[item.key] = Rejected(item.name, f"cannot be read: {reason}")
             return None
+        except ValueError as exc:
+            log.warning("%s: refusing drop-folder file %s: %s", self.device, item.name, exc)
+            self.rejected[item.key] = Rejected(item.name, str(exc))
+            return None
+        self._unreadable.pop(item.key, None)
+        return text
 
     async def _ingest(self, item: DropFile, text: str, emit: Emit, now: datetime) -> None:
         meta = {"file": item.key, "file_name": item.name,

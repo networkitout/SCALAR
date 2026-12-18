@@ -182,8 +182,10 @@ class SshClient:
             self._conn = await asyncio.wait_for(asyncssh.connect(
                 self.target.host, self.target.port,
                 username=cred.username,
+                # Only the pinned key is trusted. asyncssh then offers only its algorithm, so an
+                # appliance whose key changed type fails key exchange: mapped below to
+                # HostKeyMismatch, like a replaced key of the same type.
                 known_hosts=([self._hostkey], [], []),
-                server_host_key_algs=[alg.decode() for alg in self._hostkey.sig_algorithms],
                 config=[], agent_path=None, agent_identities=None, agent_forwarding=False,
                 x11_forwarding=False, gss_host=None, host_based_auth=False,
                 connect_timeout=self.target.timeout, login_timeout=self.target.timeout,
@@ -193,6 +195,14 @@ class SshClient:
         except asyncssh.HostKeyNotVerifiable as exc:
             raise HostKeyMismatch(f"{self.target.name}: the SSH host key does not match the "
                                   f"pinned ssh_hostkey ({exc.reason})") from None
+        except asyncssh.KeyExchangeFailed as exc:
+            if "host key" not in exc.reason.lower():
+                raise SshError(f"{self.target.name}: SSH key exchange failed: "
+                               f"{exc.reason}") from None
+            pinned = self._hostkey.get_algorithm()
+            raise HostKeyMismatch(f"{self.target.name}: the appliance offers no {pinned} host "
+                                  "key, so its SSH host key no longer matches the pinned "
+                                  "ssh_hostkey") from None
         except asyncssh.PermissionDenied:
             if self._on_auth_rejected:
                 self._on_auth_rejected()
@@ -227,7 +237,8 @@ class SshClient:
         _enforce_read_only(command)
         limit = self.target.max_output_bytes
         async with conn.create_process(command, term_type=None, encoding=None,
-                                       stdin=asyncssh.DEVNULL) as process:
+                                       stdin=asyncssh.DEVNULL,
+                                       stderr=asyncssh.DEVNULL) as process:
             chunks: list[bytes] = []
             total = 0
             async with asyncio.timeout(self.target.timeout * 5):
@@ -242,6 +253,7 @@ class SshClient:
                                        f"{limit} bytes")
                     chunks.append(chunk)
                 await process.wait_closed()
+                status = process.exit_status
         text = b"".join(chunks).decode("utf-8", "surrogateescape")
         first = text.lstrip().split("\n", 1)[0].strip()
         if error := _ERROR_RE.match(first):
@@ -250,6 +262,10 @@ class SshClient:
                 raise SshPermissionDenied(f"{self.target.name}: not permitted: {command}: "
                                           f"{message}")
             raise SshError(f"{self.target.name}: {command} failed: {message}")
+        if status not in (0, None):
+            # stderr is not read: its text could echo anything. Output from a failed command
+            # is never treated as a configuration.
+            raise SshError(f"{self.target.name}: {command} failed (exit status {status})")
         return text
 
     # ---- ConfigReader -------------------------------------------------------------------

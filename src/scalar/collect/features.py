@@ -116,7 +116,10 @@ def features_from_config(text: str) -> DeviceFeatures:
     gateway = bool(objects & {"vpn vserver", "authentication vserver"})
     idp = "authentication samlidpprofile" in objects
     saml = idp or "authentication samlaction" in objects
-    ipv6 = any(command.object in ("server", "service") and _ipv6_entity(command)
+    # add lb vserver <name> <protocol> <IP> <port>: the address follows the protocol.
+    ipv6 = any((command.object in ("server", "service") and _ipv6_entity(command))
+               or (command.object == "lb vserver" and len(command.positional) > 1
+                   and _is_ipv6(command.positional[1].strip('"')))
                for command in commands)
     hdx = any(command.object == "cr vserver" and command.positional
               and command.positional[0].strip('"').upper() == "HDX" for command in commands)

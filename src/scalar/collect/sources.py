@@ -31,6 +31,10 @@ class SourceUnavailable(Exception):
     """The feature needs NITRO, and NITRO is off for this device."""
 
 
+class NotCollectedYet(ValueError):
+    """No configuration has been collected yet, so the firmware build is unknown."""
+
+
 def unavailable(d: Device, feature: str) -> str:
     return (f"{feature} uses NITRO and is not available for this source "
             f"({d.config_source} with NITRO off)")
@@ -62,7 +66,10 @@ def latest_config(store: SnapshotStore, device: str) -> str | None:
                  if (snapshot := store.latest(device, kind)) is not None]
     if not snapshots:
         return None
-    newest = max(snapshots, key=lambda snapshot: snapshot.at)
+    # Drop-folder files ingested in one pass share an ingest time; their file times decide,
+    # and running wins only a true tie.
+    newest = max(snapshots, key=lambda snapshot: (
+        snapshot.at, str(snapshot.meta.get("file_modified", "")), snapshot.kind == "running"))
     return store.content(newest.sha256)
 
 
@@ -73,6 +80,7 @@ class Firmware:
     features: DeviceFeatures
     version_source: str  # "nitro" | "ssh" | "config header"
     features_source: str  # "nitro" | "config"
+    complete: bool = True  # False: feature gates unknown until a config is collected
 
 
 async def firmware(rt: Runtime, store: SnapshotStore, d: Device) -> Firmware:
@@ -88,9 +96,10 @@ async def firmware(rt: Runtime, store: SnapshotStore, d: Device) -> Firmware:
         async with rt.ssh_client(d) as ssh:
             raw = await ssh.version_string()
         features = features_from_config(text) if text else DeviceFeatures()
-        return Firmware(parse_version(raw, d.firmware_variant), raw, features, "ssh", "config")
+        return Firmware(parse_version(raw, d.firmware_variant), raw, features, "ssh", "config",
+                        complete=text is not None)
     if text is None:
-        raise ValueError(f"{d.name}: no configuration has been collected from the drop folder "
+        raise NotCollectedYet(f"{d.name}: no configuration has been collected from the drop folder "
                          "yet, so the firmware build is unknown")
     version = version_from_config(text, d.firmware_variant)
     return Firmware(version, version.raw, features_from_config(text), "config header", "config")

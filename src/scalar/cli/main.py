@@ -667,17 +667,25 @@ def cred_test(name: str) -> None:
     async def run() -> int:
         bad = 0
         for d in devices:
-            try:
-                if d.config_source == "ssh" and ref == rt.cfg.ssh_ref(d):
-                    async with rt.ssh_client(d) as ssh:
-                        v = await ssh.version_string()
-                else:
-                    async with rt.nitro_client(d, credential=ref) as c:
-                        v = await c.version_string()
-                typer.echo(f"OK    {d.name:<20} {v}")
-            except (NitroError, SshError, OSError, CredentialError) as exc:
-                bad += 1
-                typer.echo(f"FAIL  {d.name:<20} {exc}")
+            # Every transport that uses this reference on the device, reported separately.
+            transports = []
+            if d.config_source == "ssh" and ref == rt.cfg.ssh_ref(d):
+                transports.append("ssh")
+            if d.nitro and ref in (rt.cfg.nitro_ref(d), rt.cfg.fim_ref(d)):
+                transports.append("nitro")
+            for transport in transports:
+                label = f"{d.name} ({transport})"
+                try:
+                    if transport == "ssh":
+                        async with rt.ssh_client(d) as ssh:
+                            v = await ssh.version_string()
+                    else:
+                        async with rt.nitro_client(d, credential=ref) as c:
+                            v = await c.version_string()
+                    typer.echo(f"OK    {label:<28} {v}")
+                except (NitroError, SshError, OSError, CredentialError) as exc:
+                    bad += 1
+                    typer.echo(f"FAIL  {label:<28} {exc}")
         return bad
 
     if _run_async(run()):
@@ -1128,11 +1136,14 @@ def status(as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
         for warning in doc.get("warnings", []):
             typer.echo(f"Warning: {warning}")
         for name, health in doc.get("devices", {}).items():
-            nitro = health["nitro"]
+            # Config-collection health; a daemon from before per-device sources wrote it
+            # under "nitro" only.
+            polled = health.get("config") or health.get("nitro") or {}
             feed = health["syslog"]
-            typer.echo(f"{name}: last poll={nitro['last_ok'] or 'never'}; "
-                       f"failures={nitro['failures']}; syslog={feed['last_received'] or 'never'}; "
-                       f"lines={feed['lines']}")
+            source = (health.get("source") or {}).get("config", "nitro")
+            typer.echo(f"{name}: source={source}; last poll={polled.get('last_ok') or 'never'}; "
+                       f"failures={polled.get('failures', 0)}; "
+                       f"syslog={feed['last_received'] or 'never'}; lines={feed['lines']}")
             if feed.get("missing_sources"):
                 typer.echo(f"  log sources never received: {', '.join(feed['missing_sources'])}")
             posture = (health.get("exposure") or {}).get("posture")
@@ -1303,7 +1314,7 @@ def _run_async(coro: Any) -> Any:
         return asyncio.run(coro)
     except KeyError as exc:
         _fail(str(exc))
-    except (NitroError, CredentialError, OSError, ValueError) as exc:
+    except (NitroError, SshError, CredentialError, OSError, ValueError) as exc:
         _fail(str(exc))
 
 

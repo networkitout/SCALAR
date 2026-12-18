@@ -417,3 +417,77 @@ def test_api_devices_carry_source_and_collection_health(tmp_path: Path) -> None:
     assert item["source"]["health"] == "ok" and item["state"] == "online"
     assert item["config"]["dropfolder"]["last_file"] == "ns.conf"
     assert item["fim"]["available"] is False
+
+
+async def test_credential_test_checks_each_transport_on_its_own(tmp_path: Path, ssh: FakeSsh) -> None:
+    # sc_ssh is fine; NITRO has no usable TLS trust: only the NITRO check may fail.
+    cfg = config(tmp_path, ssh_device(ssh, nitro=True, nitro_credential="local:sc_ssh"))
+    _svc, _sink, admin = build(tmp_path, cfg)
+    items = (await call(admin, "credentials.test", {"name": "sc_ssh"}))["items"]
+    assert {item["transport"]: item["ok"] for item in items} == {"ssh": True, "nitro": False}
+    # Polling an SSH-sourced device does not need NITRO's TLS settings.
+    assert (await call(admin, "device.poll", {"device": "ns-gw-01"}))["findings"] == []
+
+
+async def test_stale_drop_folder_is_not_reported_online(tmp_path: Path) -> None:
+    cfg = config(tmp_path, {"name": "ns-gw-01", "nsip": "192.0.2.10",
+                            "config_source": "dropfolder", "nitro": False,
+                            "dropfolder": {"stale_after_hours": 1}})
+    svc, _sink, _admin = build(tmp_path, cfg)
+    (tmp_path / "drop" / "ns-gw-01").mkdir(parents=True, mode=0o750)
+    svc.dropfolders["ns-gw-01"].started_at = datetime.now(UTC) - timedelta(hours=3)
+    stop_after(svc, 1)
+    await svc.config_loop(svc.cfg.devices[0])
+    status = svc.status()
+    assert status["devices"]["ns-gw-01"]["source"]["health"] == "stale"
+    (tmp_path / "state" / "status.json").write_text(json.dumps(status, default=str))
+    database = Database(create_engine(f"sqlite:///{tmp_path / 'web.db'}"))
+    assert WebData(svc.cfg, database).devices()[0]["state"] == "stale"
+
+
+async def test_exposure_is_retried_soon_for_a_device_awaiting_its_first_file(tmp_path: Path) -> None:
+    cfg = config(tmp_path, {"name": "ns-gw-01", "nsip": "192.0.2.10",
+                            "config_source": "dropfolder", "nitro": False})
+    svc, _sink, _admin = build(tmp_path, cfg)
+    folder = tmp_path / "drop" / "ns-gw-01"
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> bool:
+        waits.append(seconds)
+        if len(waits) == 2:  # after the first run found nothing to assess
+            drop(folder, "ns.conf", BASE)
+            await svc.dropfolders["ns-gw-01"].collect(svc.emit)
+        if len(waits) > 3:
+            svc.stop()
+            return False
+        return True
+
+    svc._sleep = sleep  # type: ignore[method-assign]
+    await svc.exposure_loop()
+    assert waits[1] == 600 and waits[2] > 23 * 3600
+    assert svc.status()["devices"]["ns-gw-01"]["exposure"]["posture"]["version"] == "13.1 58.21"
+
+
+async def test_ha_role_is_read_over_nitro_for_an_ssh_sourced_device(tmp_path: Path, ssh: FakeSsh) -> None:
+    from scalar.detect.findings import AuditStatus
+
+    nitro = FakeNitro(resources={"hanode": [{"id": "0", "hacurmasterstate": "Secondary"}]})
+    cfg = Config.model_validate({
+        **config(tmp_path).model_dump(mode="json"),
+        "devices": [ssh_device(ssh, nitro=True, spki_pin="p"),
+                    {"name": "ns-gw-02", "nsip": "192.0.2.11", "spki_pin": "p"}],
+        "ha_pairs": [{"name": "pair", "nodes": ["ns-gw-01", "ns-gw-02"]}]})
+    svc, _sink, _admin = build(tmp_path, cfg, nitro)
+    svc.audit_status = lambda device, now=None: (AuditStatus.UNAVAILABLE, None)  # type: ignore[method-assign]
+    assert await svc.config_audit_status("ns-gw-01", None) == (None, None)
+
+
+def test_latest_config_prefers_the_newer_drop_folder_file(tmp_path: Path) -> None:
+    from scalar.collect.sources import latest_config
+    from scalar.store.snapshots import FileSnapshotStore
+
+    store = FileSnapshotStore(tmp_path / "configs")
+    at = datetime(2026, 12, 18, tzinfo=UTC)
+    store.put("gw", "running", "#NS14.1 Build 73.37\n", {"file_modified": "2026-12-01T00:00:00"}, at)
+    store.put("gw", "saved", "#NS14.1 Build 73.46\n", {"file_modified": "2026-12-17T00:00:00"}, at)
+    assert latest_config(store, "gw") == "#NS14.1 Build 73.46\n"

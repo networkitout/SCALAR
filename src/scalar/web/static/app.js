@@ -24,7 +24,7 @@ function element(tag, attributes = {}, children = []) {
 
 function icon(name) { return element("i", { "data-lucide": name, "aria-hidden": "true" }); }
 function iconButton(name, label, action, disabled = false) { return element("button", { type: "button", class: "icon-button", title: label, "aria-label": label, onclick: action, disabled }, [icon(name)]); }
-function badge(value, tone = value) { return element("span", { class: `badge ${levels.includes(tone) || ["online", "unmonitored", "pending", "delivered"].includes(tone) ? tone : ""}` }, [element("span", { class: "dot" }), value || "unknown"]); }
+function badge(value, tone = value) { return element("span", { class: `badge ${levels.includes(tone) || ["online", "unmonitored", "pending", "delivered", "stale"].includes(tone) ? tone : ""}` }, [element("span", { class: "dot" }), value || "unknown"]); }
 function textButton(label, action) { return element("button", { class: "text-button", onclick: action }, [label, icon("arrow-up-right")]); }
 function navigate(view) { location.hash = view; }
 function stamp(value) {

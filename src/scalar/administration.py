@@ -670,25 +670,32 @@ class Administration:
         if action == "credentials.test":
             parameters = Named.model_validate(values)
             reference = f"local:{parameters.name}"
-            devices = [
-                device
+            # Each transport that logs in with this reference, tested on its own: a read-only
+            # version check, so another transport's TLS or account cannot fail this one.
+            checks = [
+                (device, transport)
                 for device in self.rt.cfg.devices
-                if (device.nitro and self.rt.cfg.nitro_ref(device) == reference)
-                or (device.config_source == "ssh" and self.rt.cfg.ssh_ref(device) == reference)
+                for transport, uses in (
+                    ("ssh", device.config_source == "ssh"
+                     and self.rt.cfg.ssh_ref(device) == reference),
+                    ("nitro", device.nitro and self.rt.cfg.nitro_ref(device) == reference))
+                if uses
             ]
-            if not devices:
+            if not checks:
                 raise ControlError("No active appliance references this NITRO or SSH "
                                    "credential", 409)
             results = []
-            for device in devices:
+            for device, transport in checks:
                 try:
-                    result = await self._device_operation("device.probe", device.name)
-                    results.append({"device": device.name, "ok": True, **result})
+                    version = await self._credential_check(device, transport)
+                    results.append({"device": device.name, "transport": transport, "ok": True,
+                                    "version": version})
                 except (NitroError, SshError, CredentialError, OSError, ValueError,
                         httpx.TransportError, ControlError) as exc:
                     results.append(
                         {
                             "device": device.name,
+                            "transport": transport,
                             "ok": False,
                             "error": str(exc) if isinstance(exc, ControlError)
                             else str(appliance_failure(exc)),
@@ -903,7 +910,8 @@ class Administration:
                                "Save its settings before polling.", 409) from None
         if action == "logs.fetch":
             require_nitro(device, "Pulling appliance logs")
-        if device.nitro:
+        uses_nitro = device.nitro and (action != "device.poll" or device.config_source == "nitro")
+        if uses_nitro:
             self._check_tls(device)
         store = FileSnapshotStore(self.rt.cfg.paths.state_dir / "configs")
         async with self.rt.device_lock(name):
@@ -937,6 +945,17 @@ class Administration:
                     ],
                 }
             return await self._probe(device, store)
+
+    async def _credential_check(self, device: Device, transport: str) -> str:
+        if device.name not in {item.name for item in self.rt.cfg.devices}:
+            raise ControlError("Device is not in the applied inventory", 409)
+        async with self.rt.device_lock(device.name):
+            if transport == "ssh":
+                async with self.rt.ssh_client(device) as ssh:
+                    return await ssh.version_string()
+            self._check_tls(device)
+            async with self.rt.nitro_client(device) as client:
+                return await client.version_string()
 
     def _check_tls(self, device: Device) -> None:
         if (device.spki_pinning and not device.spki_pin

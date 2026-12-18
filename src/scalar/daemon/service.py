@@ -31,7 +31,13 @@ from scalar.administration import Administration, appliance_failure
 from scalar.collect.config_poller import ConfigPoller, ConfigReader
 from scalar.collect.dropfolder import DropFolder, DropFolderCollector, DropFolderError
 from scalar.collect.fim import FimMonitor
-from scalar.collect.sources import config_reader, describe, firmware, unavailable
+from scalar.collect.sources import (
+    NotCollectedYet,
+    config_reader,
+    describe,
+    firmware,
+    unavailable,
+)
 from scalar.collect.syslog_pipeline import SOURCE_CLASSES, FeedHealth, SyslogPipeline
 from scalar.config import Config, ConfigSource, Device, DeviceMode, load_config
 from scalar.control import ControlError, ControlRequest, ControlServer
@@ -72,6 +78,7 @@ from scalar.transport.tls import PinMismatch
 
 log = logging.getLogger("scalar.daemon")
 UNREACHABLE_AFTER = 5  # consecutive failed polls before a health finding
+EXPOSURE_RETRY = 600  # seconds: re-assess a device still waiting for its first config
 AUDIT_FRESH_FOR = timedelta(minutes=2)  # older audit lines cannot attribute a config change
 SINK_FAILING_AFTER = timedelta(minutes=15)  # undelivered this long: the sink is failing
 SINK_CONCURRENCY = 2  # deliveries in flight per sink, so one sink cannot hold the others back
@@ -874,8 +881,10 @@ class Service:
         if device.config_source is ConfigSource.DROPFOLDER and name in self.dropfolders:
             config["dropfolder"] = dict(self.dropfolders[name].status) or {
                 "path": str(self.dropfolders[name].folder.path)}
+        stale = bool(name in self.dropfolders and self.dropfolders[name].status.get("stale"))
+        # A scan that works but finds no new file for too long is not healthy collection.
         source = {**describe(device), "health": "failed" if health.failures else
-                  "ok" if health.last_ok else "not recorded"}
+                  "stale" if stale else "ok" if health.last_ok else "not recorded"}
         if device.config_source is ConfigSource.NITRO:
             nitro: dict[str, object] = asdict(health)
         elif device.nitro:
@@ -971,13 +980,24 @@ class Service:
                                   ) -> tuple[AuditStatus | None, datetime | None]:
         """ConfigPoller's AuditStatusSource: audit_status, except that an unavailable feed on
         an HA secondary is not escalated, since HA-synced changes carry no audit trail there.
-        The HA role is known only over NITRO; other sources treat the node as primary."""
+        The HA role is read over NITRO: the poll's own client, or for an SSH-sourced device
+        with NITRO on a short read-only session. Without NITRO the node counts as primary."""
         status, since = self.audit_status(device)
-        if (status is AuditStatus.UNAVAILABLE and self.cfg.pair_of(device)
-                and isinstance(client, NitroClient)
-                and await self._ha_secondary(device, client)):
-            return None, None
-        return status, since
+        if status is not AuditStatus.UNAVAILABLE or not self.cfg.pair_of(device):
+            return status, since
+        if isinstance(client, NitroClient):
+            secondary = await self._ha_secondary(device, client)
+        else:
+            configured = next((d for d in self.cfg.devices if d.name == device), None)
+            secondary = False
+            if configured is not None and configured.nitro:
+                try:
+                    async with self.rt.nitro_client(configured) as nitro:
+                        secondary = await self._ha_secondary(device, nitro)
+                except Exception as exc:  # noqa: BLE001 - e.g. no TLS pin: treat as primary
+                    log.info("%s: HA role unknown (%s); treating the node as primary", device,
+                             type(exc).__name__)
+        return (None, None) if secondary else (status, since)
 
     async def _ha_secondary(self, device: str, client: NitroClient) -> bool:
         """Whether NITRO (read-only `show ha node`) reports this node as the HA secondary.
@@ -1259,13 +1279,22 @@ class Service:
                           "last_ok": h.last_ok.isoformat() if h.last_ok else None}))
 
     async def exposure_loop(self) -> None:
+        """Assess every device daily. A device still waiting for its first collected config
+        (drop folder, or SSH feature gates) is retried every EXPOSURE_RETRY until it has one."""
         await self._sleep(60)
+        awaiting: set[str] = set()
+        next_full = datetime.now(UTC)
         while not self._stop.is_set():
-            # Once per run (daily); the outbox repeats it at most every 6 hours.
-            stale = None if self.paused else from_stale_cve_data(self.cve_data)
-            if stale is not None:
-                await self.record(stale)
+            full = datetime.now(UTC) >= next_full
+            if full:
+                next_full = datetime.now(UTC) + timedelta(days=1)
+                # Once per run (daily); the outbox repeats it at most every 6 hours.
+                stale = None if self.paused else from_stale_cve_data(self.cve_data)
+                if stale is not None:
+                    await self.record(stale)
             for d in self.cfg.devices:
+                if not full and d.name not in awaiting:
+                    continue
                 health = self.exposure_health[d.name]
                 try:
                     async with self.rt.device_lock(d.name):
@@ -1274,6 +1303,7 @@ class Service:
                         health.attempts += 1
                         health.last_attempt = datetime.now(UTC)
                         found = await firmware(self.rt, self.store, d)
+                        (awaiting.discard if found.complete else awaiting.add)(d.name)
                         report = assess(d.name, found.version, found.features, self.cve_data)
                         if found.features_source == "config":
                             report.warnings.append(
@@ -1304,7 +1334,10 @@ class Service:
                                          _error_text(exc) if isinstance(exc, SQLAlchemyError)
                                          else registry.scrub(str(exc)))
                     log.info("%s: exposure check skipped: %s", d.name, exc)
-            if not await self._sleep(24 * 3600):
+                    (awaiting.add if isinstance(exc, NotCollectedYet) else awaiting.discard)(
+                        d.name)
+            wait = (next_full - datetime.now(UTC)).total_seconds()
+            if not await self._sleep(min(wait, EXPOSURE_RETRY) if awaiting else wait):
                 break
 
     async def _lifecycle_due(self, report: ExposureReport) -> tuple[bool, dict[str, Any]]:

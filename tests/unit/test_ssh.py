@@ -11,6 +11,7 @@ from scalar.transport.ssh import (
     ReadOnlyViolation,
     SshAuthRejected,
     SshClient,
+    SshError,
     SshPermissionDenied,
     SshTarget,
     clean_output,
@@ -58,12 +59,21 @@ async def test_commands_outside_the_allowlist_are_never_sent(fake: FakeSsh) -> N
     assert fake.logins == 0
 
 
-async def test_pinned_host_key_mismatch_fails_before_authentication(fake: FakeSsh) -> None:
-    other = asyncssh.generate_private_key("ssh-ed25519").export_public_key().decode()
+@pytest.mark.parametrize("pinned_type", ["ssh-ed25519", "ecdsa-sha2-nistp256", "ssh-rsa"])
+async def test_pinned_host_key_mismatch_fails_before_authentication(fake: FakeSsh, pinned_type: str) -> None:
+    # The same key type replaced, or a rotation to another type: both are a mismatch.
+    other = asyncssh.generate_private_key(pinned_type).export_public_key().decode()
     with pytest.raises(HostKeyMismatch):
         async with client(fake, hostkey=other) as c:
             await c.running_config()
     assert fake.auth_attempts == []
+
+
+async def test_failed_command_output_is_never_a_config(fake: FakeSsh) -> None:
+    fake.failing.add("show ns runningConfig")
+    async with client(fake) as c:
+        with pytest.raises(SshError, match="exit status 2"):
+            await c.running_config()
 
 
 @pytest.mark.parametrize("kbdint", [False, True])

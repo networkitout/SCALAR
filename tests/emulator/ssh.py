@@ -29,6 +29,7 @@ class FakeSsh:
     show_times: bool = True  # `show ns config` prints the change/save times
     keyboard_interactive: bool = False  # offer keyboard-interactive as well as password
     denied: set[str] = field(default_factory=set)  # commands the cmdPolicy refuses
+    failing: set[str] = field(default_factory=set)  # commands that fail: stderr, exit 2
     commands: list[str] = field(default_factory=list)
     shells: int = 0  # shell or PTY requests (SCALAR must never make one)
     auth_attempts: list[tuple[str, str]] = field(default_factory=list)  # (user, method)
@@ -88,6 +89,10 @@ class FakeSsh:
             return
         self.commands.append(command)
         known = {"show ns runningConfig", "show ns ns.conf", "show ns version", "show ns config"}
+        if command in self.failing:
+            process.stderr.write("internal error\n")
+            process.exit(2)
+            return
         if command in self.denied or command not in known:
             process.stdout.write(COMMAND_POLICY_DENIED + "\n")
             process.exit(1)

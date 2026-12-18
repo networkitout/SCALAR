@@ -71,6 +71,7 @@ class WebData:
             config = health.get("config") or nitro
             feed = health.get("syslog", {})
             reachable = bool(config.get("last_ok")) and not config.get("failures")
+            stale = (health.get("source") or {}).get("health") == "stale"
             current = status["state"] not in {"stale", "not-running", "unavailable", "paused"}
             pair = self.cfg.pair_of(device.name)
             result.append(
@@ -79,7 +80,8 @@ class WebData:
                     "address": device.nsip,
                     "mode": str(device.mode),
                     "pair": pair.name if pair else None,
-                    "state": "online" if reachable and current else "unmonitored",
+                    "state": ("stale" if stale and current else
+                              "online" if reachable and current else "unmonitored"),
                     "pinned": device.nitro and device.spki_pinning and bool(device.spki_pin),
                     "source": {**device.source_summary(),
                                "health": (health.get("source") or {}).get("health")},
