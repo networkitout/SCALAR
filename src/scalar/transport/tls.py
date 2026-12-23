@@ -61,15 +61,26 @@ def describe_cert(der_cert: bytes) -> PeerCertInfo:
     )
 
 
+def inspection_ssl_context() -> ssl.SSLContext:
+    """Context for reading a certificate before it is trusted: no chain check, TLS 1.2+.
+
+    The floor matches make_ssl_context, so a pin is only ever offered for a server that the
+    NITRO client will later be able to reach with the same protocol versions.
+    """
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE  # inspection only; nothing is sent
+    return ctx
+
+
 def fetch_peer_cert(host: str, port: int = 443, timeout: float = 10.0) -> PeerCertInfo:
     """Read the server certificate without validating it, for trust-on-first-use pinning.
 
     Sends no HTTP request and no credentials; the caller must show the result to an admin
     and get explicit confirmation before storing the pin.
     """
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE  # inspection only; nothing is sent
+    ctx = inspection_ssl_context()
     with socket.create_connection((host, port), timeout=timeout) as sock, \
             ctx.wrap_socket(sock, server_hostname=host) as tls:
         der = tls.getpeercert(binary_form=True)
