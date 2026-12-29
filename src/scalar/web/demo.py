@@ -235,14 +235,14 @@ def preview_app() -> FastAPI:
                 for source, expected, lines in sources]
 
     def posture(number: int) -> dict[str, object]:
-        train, build = ("14.1", "73.46") if number < 2 else ("13.1", "64.23")
+        train, build = ("14.1", "73.64") if number < 2 else ("13.1", "64.23")
         vulnerable = number >= 2
         return {"assessed_at": (now - timedelta(hours=5)).isoformat(),
                 "version": f"{train} {build}", "train": train,
                 "worst": "vulnerable" if vulnerable else "fixed",
                 "lifecycle": "end_of_maintenance" if train == "13.1" else "supported",
-                "min_safe_build": "64.29" if train == "13.1" else "73.46",
-                "actionable": ["CVE-2026-107406"] if vulnerable else [],
+                "min_safe_build": "64.43" if train == "13.1" else "73.64",
+                "actionable": ["CVE-2026-120868", "CVE-2026-141120"] if vulnerable else [],
                 "needs_attention": [], "warnings": []}
 
     status = {

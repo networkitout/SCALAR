@@ -8,7 +8,8 @@ CLI and an authenticated browser dashboard. It:
   secret-redacted diff, unsaved-change ("drift") detection, and detection of an `ns.conf`
   edited on disk;
 - **checks firmware builds** against the CVEs exploited in the wild (CitrixBleed,
-  CitrixBleed 2, CVE-2025-6543/7775, the 2026 SAML and CVE-2026-88771 bulletins). It gates
+  CitrixBleed 2, CVE-2025-6543/7775, the 2026 SAML and CVE-2026-88771 bulletins) and the
+  main CVEs of Citrix's November and December 2026 bulletins. It gates
   each CVE on whether the vulnerable feature (Gateway/AAA, SAML, IPv6 LB, ...) is configured;
 - **hunts for indicators of compromise** in NetScaler logs with a tested YAML rule pack and
   session-hijack correlation;

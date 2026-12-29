@@ -1,17 +1,18 @@
 # Configuration posture and forensic observables. Matches establish feature applicability or
 # evidence that needs review; they never establish that an appliance was exploited.
 schema_version: 1
-data_version: "2026-10-13"
+data_version: "2026-12-29"
 
 indicators:
   - id: gateway-or-aaa-configured
     kind: feature
     severity: info
     title: NetScaler Gateway or AAA virtual server is configured
-    rationale: Gateway and AAA configuration is an applicability condition for several exploited CVEs. This configuration alone does not indicate vulnerability or exploitation; firmware exposure must be assessed separately.
+    rationale: Gateway and AAA configuration is an applicability condition for several CVEs, many of them exploited. This configuration alone does not indicate vulnerability or exploitation; firmware exposure must be assessed separately.
     remediation: Confirm the appliance is on a fixed build, follow each applicable Citrix bulletin, and review Gateway and AAA telemetry for independent evidence of abuse.
     cves: [CVE-2023-3519, CVE-2023-4966, CVE-2023-6549, CVE-2025-5777, CVE-2025-6543,
-           CVE-2025-7775, CVE-2026-8452, CVE-2026-19490]
+           CVE-2025-7775, CVE-2026-8452, CVE-2026-19490, CVE-2026-107412, CVE-2026-120864,
+           CVE-2026-141111]
     references:
       - https://support.citrix.com/external/article/CTX561482
       - https://support.citrix.com/external/article/CTX579459
@@ -21,6 +22,8 @@ indicators:
       - https://support.citrix.com/external/article/CTX694938
       - https://support.citrix.com/external/article/CTX696604
       - https://support.citrix.com/external/article/CTX696939
+      - https://support.citrix.com/external/article/CTX697305
+      - https://support.citrix.com/external/article/CTX697390
     match_any:
       - {verbs: [add], objects: ["vpn vserver", "authentication vserver"]}
     positive_tests: ["add vpn vserver gw SSL 192.0.2.10 443"]
@@ -32,12 +35,13 @@ indicators:
     title: SAML authentication is configured
     rationale: A SAML service-provider action or IdP profile makes SAML-specific advisories relevant. The configuration does not show that the firmware is vulnerable or that exploitation occurred.
     remediation: Compare the running build with the fixed builds in Citrix guidance and validate SAML configuration, certificates, and authentication logs.
-    cves: [CVE-2022-27518, CVE-2026-19490, CVE-2026-88779, CVE-2026-107406]
+    cves: [CVE-2022-27518, CVE-2026-19490, CVE-2026-88779, CVE-2026-107406, CVE-2026-107413]
     references:
       - https://support.citrix.com/external/article/CTX474995
       - https://support.citrix.com/external/article/CTX696939
       - https://support.citrix.com/external/article/CTX697174
       - https://support.citrix.com/external/article/CTX697191
+      - https://support.citrix.com/external/article/CTX697305
     match_any:
       - {verbs: [add], objects: ["authentication samlaction", "authentication samlidpprofile"]}
     positive_tests: ["add authentication samlAction corp-saml -samlIdPCertName corp"]
@@ -91,11 +95,12 @@ indicators:
     kind: feature
     severity: info
     title: HDX content-routing virtual server is configured
-    rationale: HDX content routing is an applicability condition listed for CVE-2025-7775. This setting alone does not determine firmware exposure or indicate exploitation.
-    remediation: Verify the build against CTX694938 and remove the HDX content-routing service if it is not required.
-    cves: [CVE-2025-7775]
+    rationale: HDX content routing is an applicability condition listed for CVE-2025-7775 and CVE-2026-120864. This setting alone does not determine firmware exposure or indicate exploitation.
+    remediation: Verify the build against CTX694938 and CTX697305 and remove the HDX content-routing service if it is not required.
+    cves: [CVE-2025-7775, CVE-2026-120864]
     references:
       - https://support.citrix.com/external/article/CTX694938
+      - https://support.citrix.com/external/article/CTX697305
     match_any:
       - verbs: [add]
         objects: ["cr vserver"]

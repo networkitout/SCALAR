@@ -191,9 +191,9 @@ def test_exposure_offline_exit_code() -> None:
     assert r.exit_code == 2
     assert "CVE-2025-5777" in r.output
     r = runner.invoke(cli.app, ["exposure", "--version-string",
-                                "NetScaler NS14.1: Build 73.46.nc"])
+                                "NetScaler NS14.1: Build 73.64.nc"])
     assert r.exit_code == 0, r.output
-    assert "minimum safe build on 14.1: 73.46" in r.output
+    assert "minimum safe build on 14.1: 73.64" in r.output
 
 
 def test_exposure_exits_2_when_exploited_exposure_is_unknown() -> None:

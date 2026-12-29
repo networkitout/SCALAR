@@ -207,8 +207,17 @@ tests/    unit/, fixtures/{nsconf,nitro,nslog,sweep}/, rules/, integration/, emu
 | 2026-88771/88772 | CTX697096 | 73.37 | 64.23 | 37.279 | default config / DTLS |
 | 2026-88779 | CTX697174 | 73.41 | 64.28 | 37.282 | SAML SP or IdP |
 | 2026-107406 | CTX697191 | 73.46 | 64.29 | 37.283 | SAML SP or IdP |
+| 2026-120868 | CTX697305 | 73.57 | 64.39 | 37.293 | default config |
+| 2026-107412 | CTX697305 | 73.57 | 64.39 | 37.293 | Gateway/AAA |
+| 2026-120864 | CTX697305 | 73.57 | 64.39 | 37.293 | Gateway/AAA or HDX CR |
+| 2026-107413 | CTX697305 | 73.57 | 64.39 | 37.293 | SAML SP or IdP |
+| 2026-120863 | CTX697305 | 73.57 | 64.39 | 37.293 | management access |
+| 2026-141111 | CTX697390 | 73.64 | 64.43 | 37.296 | Gateway/AAA |
+| 2026-141112 | CTX697390 | 73.64 | 64.43 | 37.296 | LB/CS/ADNS (not detected) |
+| 2026-141120 | CTX697390 | 73.64 | 64.43 | 37.296 | default config |
+| 2026-141121 | CTX697390 | 73.64 | 64.43 | 37.296 | management access |
 
-Minimum safe builds (every advisory above fixed): **14.1-73.46**, **13.1-64.29**, **13.1-FIPS/NDcPP 37.283**. `src/scalar/data/cve_builds.yaml` is the source of truth; this table is a summary.
+Minimum safe builds (every advisory above fixed): **14.1-73.64**, **13.1-64.43**, **13.1-FIPS/NDcPP 37.296**. 14.1-FIPS uses the 14.1 builds, except CTX697305 (73.58). CTX697305 and CTX697390 cover more CVEs than the table lists; comments in the data file describe the rest. `src/scalar/data/cve_builds.yaml` is the source of truth; this table is a summary.
 
 **Log rules** (YAML; each rule must carry positive and negative test vectors):
 - **CVE-2025-5777:** `AAA Message … Authentication is rejected for` containing bytes `\x80-\xff`.

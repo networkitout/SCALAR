@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+**Advisory data (2026-12-29).** The CVE table now covers Citrix bulletins CTX697305
+(November 12) and CTX697390 (December 10). Minimum safe builds are now 14.1-73.64,
+13.1-64.43 and 13.1-FIPS/NDcPP 37.296. Both bulletins include flaws that need no special
+configuration, so every older build is reported as vulnerable: expect new exposure findings
+after upgrading. The bulletins' other CVEs, mostly for features SCALAR does not detect, are described in
+comments in `cve_builds.yaml`.
+
+**Dependencies.** `requirements.lock` is regenerated to match the minimum versions in
+`pyproject.toml` (psycopg 3.3.10 or later).
+
 **Documentation.** The README now starts with installation: a table to choose between the
 native, Docker and Docker Desktop installs, a shared "What goes in config.yaml" guide, and
 numbered steps for each method. Fixes where the docs and files disagreed:

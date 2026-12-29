@@ -16,7 +16,7 @@
 # Train keys: 12.1, 12.1-fips, 12.1-ndcpp, 13.0, 13.1, 13.1-fips, 13.1-ndcpp, 14.1, 14.1-fips
 # Update data_version whenever this file changes. The tool warns when it's >30 days old.
 
-data_version: "2026-10-13"
+data_version: "2026-12-29"
 
 lifecycle:
   # status: supported | end_of_maintenance | end_of_life
@@ -249,5 +249,121 @@ advisories:
     requires: [saml]
     fixed: {"13.1": "64.29", "14.1": "73.46", "14.1-fips": "73.46", "13.1-fips": "37.283",
             "13.1-ndcpp": "37.283"}
+    unfixed: ["12.1", "13.0"]
+    verified: true
+
+  # CTX697305 (2026-11-12) lists 28 CVEs with the same fixed builds. Listed here: the main
+  # ones that need no configuration or that an existing gate covers. Left out: two rated 6.9
+  # (CVE-2026-111335, denial of service; CVE-2026-111338, authentication material written to
+  # /var/log/httperror.log) and those for features SCALAR does not detect (SMPP, DNS/DoH,
+  # PUSH, RTSP, WebAuth/Email/certificate/KBA authentication, EPA, HTTP/2, B64DECODE, AppFW,
+  # Diameter/SIP/MQTT/RADIUS, GSLB, LSN, QUIC, BGP, TLS 1.3 ECH). CVE-2026-120868 already reports every affected build as vulnerable.
+  - id: CVE-2026-120868
+    title: Memory overflow in packet processing, default configuration (bulletin covers 28 CVEs)
+    bulletin: CTX697305
+    exploited: false
+    severity: critical
+    requires: []
+    fixed: {"13.1": "64.39", "14.1": "73.57", "14.1-fips": "73.58", "13.1-fips": "37.293",
+            "13.1-ndcpp": "37.293"}
+    unfixed: ["12.1", "13.0"]
+    verified: true
+
+  - id: CVE-2026-107412
+    title: Memory overflows in Gateway/AAA (bulletin also covers CVE-2026-111342 and CVE-2026-111333)
+    bulletin: CTX697305
+    exploited: false
+    severity: critical
+    requires: [gateway_or_aaa]
+    fixed: {"13.1": "64.39", "14.1": "73.57", "14.1-fips": "73.58", "13.1-fips": "37.293",
+            "13.1-ndcpp": "37.293"}
+    unfixed: ["12.1", "13.0"]
+    verified: true
+
+  - id: CVE-2026-120864
+    title: Memory overflow in ICA proxy (Gateway/AAA or HDX content routing)
+    bulletin: CTX697305
+    exploited: false
+    severity: critical
+    requires: [gateway_or_aaa, hdx_content_routing]
+    requires_mode: any
+    fixed: {"13.1": "64.39", "14.1": "73.57", "14.1-fips": "73.58", "13.1-fips": "37.293",
+            "13.1-ndcpp": "37.293"}
+    unfixed: ["12.1", "13.0"]
+    verified: true
+
+  - id: CVE-2026-107413
+    title: Memory overflow in SAML authentication (SAML action)
+    bulletin: CTX697305
+    exploited: false
+    severity: high
+    # Superset: the bulletin's gate is a SAML action (SP); this gate is also true for an IdP.
+    requires: [saml]
+    fixed: {"13.1": "64.39", "14.1": "73.57", "14.1-fips": "73.58", "13.1-fips": "37.293",
+            "13.1-ndcpp": "37.293"}
+    unfixed: ["12.1", "13.0"]
+    verified: true
+
+  - id: CVE-2026-120863
+    title: Memory overflow in the management plane (NSIP reachable from an untrusted host)
+    bulletin: CTX697305
+    exploited: false
+    severity: high
+    requires: []
+    fixed: {"13.1": "64.39", "14.1": "73.57", "14.1-fips": "73.58", "13.1-fips": "37.293",
+            "13.1-ndcpp": "37.293"}
+    unfixed: ["12.1", "13.0"]
+    verified: true
+
+  # CTX697390 (2026-12-10) lists 11 ADC/Gateway CVEs with the same fixed builds. Not listed
+  # here: CVE-2026-141114 to 141119, high-severity and dependent on features SCALAR does not
+  # detect (dynamic routing, SSL/DTLS, GSLB, HTTP, policy expressions, AppFW).
+  # CVE-2026-141120 already reports every affected build as vulnerable. CVE-2026-141110
+  # affects only the SVM (SDX), which SCALAR does not monitor.
+  - id: CVE-2026-141111
+    title: Memory overflows with potential RCE (Gateway/AAA)
+    bulletin: CTX697390
+    exploited: false
+    severity: critical
+    requires: [gateway_or_aaa]
+    fixed: {"13.1": "64.43", "14.1": "73.64", "14.1-fips": "73.64", "13.1-fips": "37.296",
+            "13.1-ndcpp": "37.296"}
+    unfixed: ["12.1", "13.0"]
+    verified: true
+
+  - id: CVE-2026-141112
+    title: Memory overflows with potential RCE (LB/CS vserver, ADNS or LSN ALG; see also CVE-2026-141113)
+    bulletin: CTX697390
+    exploited: false
+    severity: critical
+    # Superset: SCALAR has no gate for LB/CS vservers, ADNS services or LSN SIP/RTSP ALG, so
+    # this is reported on every affected build rather than risk a false "not exposed".
+    # CVE-2026-141113 (critical) needs one of LSN, NAT64, IP tunnels, DHCP client, LLDP,
+    # WLM/SASP, an HA pair or a cluster net profile.
+    requires: []
+    fixed: {"13.1": "64.43", "14.1": "73.64", "14.1-fips": "73.64", "13.1-fips": "37.296",
+            "13.1-ndcpp": "37.296"}
+    unfixed: ["12.1", "13.0"]
+    verified: true
+
+  - id: CVE-2026-141120
+    title: Memory-safety flaws in core IPv6/ICMP/L3 processing, default configuration
+    bulletin: CTX697390
+    exploited: false
+    severity: high
+    requires: []
+    fixed: {"13.1": "64.43", "14.1": "73.64", "14.1-fips": "73.64", "13.1-fips": "37.296",
+            "13.1-ndcpp": "37.296"}
+    unfixed: ["12.1", "13.0"]
+    verified: true
+
+  - id: CVE-2026-141121
+    title: Authenticated (low-privilege) privilege escalation on the management interface (NSIP/CLIP/SNIP)
+    bulletin: CTX697390
+    exploited: false
+    severity: high
+    requires: []
+    fixed: {"13.1": "64.43", "14.1": "73.64", "14.1-fips": "73.64", "13.1-fips": "37.296",
+            "13.1-ndcpp": "37.296"}
     unfixed: ["12.1", "13.0"]
     verified: true
