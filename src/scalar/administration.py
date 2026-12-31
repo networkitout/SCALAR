@@ -51,7 +51,7 @@ from scalar.secrets.escrow import make_backup, restore_backup
 from scalar.secrets.vault import atomic_write
 from scalar.store.archive import RawArchive
 from scalar.store.database import Database
-from scalar.store.snapshots import FileSnapshotStore
+from scalar.store.snapshots import FileSnapshotStore, approve_config
 from scalar.transport.nitro import AuthRejected, NitroError, PermissionDenied
 from scalar.transport.tls import PinMismatch, fetch_peer_cert
 from scalar.web.auth import AuthenticationError, Role, load_accounts, update_user
@@ -143,6 +143,8 @@ OPERATOR_ACTIONS = frozenset(
         "hunts.list",
         "hunts.get",
         "notifications.test",
+        "finding.ack",
+        "config.approve",
     }
 )
 SELF_ACTIONS = frozenset({"account.password"})
@@ -205,6 +207,16 @@ class ConfigUpdate(Parameters):
 
 class DeviceOperation(Parameters):
     device: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+
+
+class ConfigApproval(DeviceOperation):
+    snapshot: str = Field(pattern=r"^[a-f0-9]{64}$")
+    note: str = Field(default="", max_length=1000)
+
+
+class FindingAcknowledgement(Parameters):
+    finding: str = Field(pattern=r"^[a-f0-9]{16}$")
+    note: str = Field(default="", max_length=1000)
 
 
 class ArchiveOperation(DeviceOperation):
@@ -336,7 +348,8 @@ class Administration:
                request_id: str = "", duration_ms: float | None = None,
                error: ControlError | None = None, error_type: str | None = None) -> None:
         self.audit_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        target = request.parameters.get("name", request.parameters.get("device"))
+        target = next((request.parameters[key] for key in ("name", "device", "finding")
+                       if key in request.parameters), None)
         document = {
             "at": datetime.now(UTC).isoformat(),
             "actor": request.actor,
@@ -735,6 +748,30 @@ class Administration:
                 return await asyncio.to_thread(self.database.hunt, parameters.id)
             except KeyError:
                 raise ControlError("Hunt run not found or expired by retention", 404) from None
+        if action == "finding.ack":
+            parameters = FindingAcknowledgement.model_validate(values)
+            try:
+                document, count = await asyncio.to_thread(
+                    self.database.acknowledge, parameters.finding, f"{request.actor}@web",
+                    parameters.note or None)
+            except KeyError:
+                raise ControlError("Finding not found or expired by retention", 404) from None
+            return {"acknowledged": count, "rule_id": document["rule_id"]}
+        if action == "config.approve":
+            parameters = ConfigApproval.model_validate(values)
+            try:
+                self.rt.cfg.device(parameters.device)
+            except KeyError:
+                raise ControlError("Device is not in the applied inventory", 409) from None
+            try:
+                review = await asyncio.to_thread(
+                    approve_config,
+                    FileSnapshotStore(self.rt.cfg.paths.state_dir / "configs"),
+                    parameters.device, parameters.snapshot, f"{request.actor}@web",
+                    registry.scrub(parameters.note) if parameters.note else None)
+            except ValueError as exc:
+                raise ControlError(str(exc), 404) from None
+            return {"approved": review.sha256, "changes_since": review.changes_since}
         if action == "tools.diff":
             parameters = DiffOperation.model_validate(values)
             diff = await asyncio.to_thread(

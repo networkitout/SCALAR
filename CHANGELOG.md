@@ -22,6 +22,11 @@ pipes. The command now exists and takes a short hexadecimal id:
 **Dependencies.** `requirements.lock` is regenerated to match the minimum versions in
 `pyproject.toml` (psycopg 3.3.10 or later).
 
+**Reviews in the dashboard.** Findings show who acknowledged them and can be filtered to those
+nobody has. Operators and administrators can acknowledge a finding from its details, and
+approve a running-configuration snapshot from **Configuration**. Both are recorded in the
+administration audit trail; viewers see them but cannot change them.
+
 **Configuration baseline.** The first poll of a device used to accept its configuration
 silently, even if it was already compromised. It now raises one `config-baseline-recorded`
 finding with the forensic checks' results and an inventory to review. **After upgrading, expect

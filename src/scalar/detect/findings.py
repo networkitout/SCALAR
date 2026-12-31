@@ -251,6 +251,9 @@ def from_config_baseline(device: str, checks: Iterable[ForensicCheck],
             "inventory_counts": counts,
             "inventory": {name: list(lines[:BASELINE_LINES])
                           for name, lines in inventory.items()},
+            "why_it_matters": "Change alerts only report differences from this configuration. "
+                              "Anything an attacker added before monitoring started is part of "
+                              "it and will not be reported again.",
             "remediation": "Confirm that every listed account, policy, server, log destination "
                            "and page action is expected, then record the review with: "
                            f"scalar config approve {device} {snapshot}",

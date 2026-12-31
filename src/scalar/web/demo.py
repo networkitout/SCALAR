@@ -17,7 +17,7 @@ from scalar.detect.rules import load_rules
 from scalar.detect.severity import Severity
 from scalar.parse.nslog import parse_line
 from scalar.store.database import Database, IndexedEvent
-from scalar.store.snapshots import FileSnapshotStore
+from scalar.store.snapshots import FileSnapshotStore, approve_config
 from scalar.trace.index import ConfigIndexer
 from scalar.web.app import create_app
 
@@ -225,6 +225,10 @@ def preview_app() -> FastAPI:
                       at=now - timedelta(minutes=12))
         snapshots.put(name, "saved", config, at=now - timedelta(days=2))
         indexer.sync(name)
+    for name, position in ((names[0], -1), (names[1], 0)):
+        approve_config(snapshots, name, snapshots.history(name, "running")[position].sha256,
+                       "ops.admin@web", "Matches change record CHG-1042")
+    database.acknowledge("preview-1", "ops.admin@web", "Planned maintenance from the VPN range")
     def coverage(number: int) -> list[dict[str, object]]:
         shell = 0 if number == 3 else 310  # one device never sent shell logs
         sources = [("ns.log", True, 9400), ("shell (bash.log/sh.log)", True, shell),

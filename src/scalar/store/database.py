@@ -15,12 +15,14 @@ from typing import Any
 from sqlalchemy import (
     JSON,
     Column,
+    ColumnElement,
     DateTime,
     ForeignKey,
     Index,
     Integer,
     MetaData,
     String,
+    Subquery,
     Table,
     Text,
     and_,
@@ -164,6 +166,26 @@ class IndexedEvent:
         if self.identity is None:
             value = f"{self.event.device}\0{self.event.source}\0{self.event.raw}".encode()
             object.__setattr__(self, "identity", hashlib.sha256(value).hexdigest())
+
+
+def latest_acks() -> Subquery:
+    """The newest acknowledgement per dedup key; join on ack_covers()."""
+    newest = (select(func.max(finding_acks.c.id).label("id"))
+              .group_by(finding_acks.c.dedup_key).subquery())
+    return select(finding_acks).join(newest, newest.c.id == finding_acks.c.id).subquery()
+
+
+def ack_covers(latest: Subquery) -> ColumnElement[bool]:
+    return and_(latest.c.dedup_key == findings.c.dedup_key,
+                latest.c.acknowledged_at >= findings.c.stored_at)
+
+
+def with_ack(document: dict[str, Any], acknowledged_at: datetime | None, actor: str | None,
+             note: str | None) -> dict[str, Any]:
+    at = _aware(acknowledged_at)
+    return {**document, "ack_id": ack_id(document["dedup_key"]),
+            "acknowledged": {"at": at.isoformat(), "by": actor, "note": note}
+            if at is not None else None}
 
 
 def _client_ip(event: LogEvent) -> str | None:
@@ -509,30 +531,18 @@ class Database:
         unacknowledged: bool = False, limit: int = 1000,
     ) -> list[dict[str, Any]]:
         """recent_findings plus each finding's ``ack_id`` and ``acknowledged`` (None: open)."""
-        newest = (select(func.max(finding_acks.c.id).label("id"))
-                  .group_by(finding_acks.c.dedup_key).subquery())
-        latest = (select(finding_acks).join(newest, newest.c.id == finding_acks.c.id).subquery())
+        latest = latest_acks()
         query = (
             select(findings.c.document, latest.c.acknowledged_at, latest.c.actor, latest.c.note)
-            .select_from(findings.outerjoin(latest, and_(
-                latest.c.dedup_key == findings.c.dedup_key,
-                latest.c.acknowledged_at >= findings.c.stored_at)))
+            .select_from(findings.outerjoin(latest, ack_covers(latest)))
             .where(findings.c.observed_at >= since, findings.c.severity >= int(min_severity))
             .order_by(findings.c.observed_at.desc())
             .limit(limit)
         )
         if unacknowledged:
             query = query.where(latest.c.id.is_(None))
-        result = []
         with self.engine.connect() as connection:
-            for document, acknowledged_at, actor, note in connection.execute(query):
-                at = _aware(acknowledged_at)
-                result.append({
-                    **document, "ack_id": ack_id(document["dedup_key"]),
-                    "acknowledged": {"at": at.isoformat(), "by": actor, "note": note}
-                    if at is not None else None,
-                })
-        return result
+            return [with_ack(*row) for row in connection.execute(query)]
 
     def acknowledge(self, identifier: str, actor: str, note: str | None = None,
                     now: datetime | None = None) -> tuple[dict[str, Any], int]:

@@ -101,6 +101,25 @@ const AdminUI = (() => {
     catch (error) { toast(`${title} failed`); showResult(`${title} failed`, error.message); }
   }
 
+  function acknowledgeFinding(record) {
+    const note = field("Note (optional)", "textarea", "", { maxLength: 1000, rows: 3 });
+    dialog("Acknowledge finding", [element("p", { class: "confirmation-text", text: "This covers every stored occurrence of this finding. Alerts are not muted, and a new occurrence is open again." }), note.wrapper], "Acknowledge", async () => {
+      const result = await call("finding.ack", { finding: record.ack_id, note: note.value().trim() });
+      $("#detail-dialog").close();
+      toast(`Acknowledged ${result.acknowledged} occurrence(s)`);
+      loadView();
+    });
+  }
+
+  function approveConfiguration(device, snapshot) {
+    const note = field("Note (optional)", "textarea", "", { maxLength: 1000, rows: 3 });
+    dialog("Approve configuration", [element("p", { class: "confirmation-text", text: `Record that you reviewed running configuration ${snapshot.sha256.slice(0, 12)} of ${device}. Alerts are not muted.` }), note.wrapper], "Approve", async () => {
+      await call("config.approve", { device, snapshot: snapshot.sha256, note: note.value().trim() });
+      toast(`Approved snapshot ${snapshot.index} of ${device}`);
+      loadView();
+    });
+  }
+
   function deviceActions(device) {
     const work = deviceWork.get(device);
     const busy = work?.status === "running";
@@ -736,5 +755,5 @@ const AdminUI = (() => {
   }
   function openOperations(tab = "devices") { if (["detection", "devices"].includes(tab)) { navigate(tab); return; } operationsTab = tab; navigate("operations"); }
   function reset() { settingsDraft = null; settingsDevice = null; detectionDevice = ""; selectedHunt = null; historyFilters = { days: "30", device: "", source: "", offset: 0 }; deviceCredentials = { items: [], error: null }; deviceWork.clear(); syncDeviceActions(); state.adminDirty = false; document.querySelectorAll(".admin-dialog").forEach(modal => modal.close()); }
-  return { call, settings, users, credentials, detection, operations, account, openSettings, focusSettingsDevice, openOperations, deviceActions, syncDeviceActions, canOperate, isAdmin, reset };
+  return { call, settings, users, credentials, detection, operations, account, openSettings, focusSettingsDevice, openOperations, deviceActions, syncDeviceActions, acknowledgeFinding, approveConfiguration, canOperate, isAdmin, reset };
 })();
