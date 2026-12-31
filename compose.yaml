@@ -52,6 +52,7 @@ services:
       - run:/run/scalar
       - db-secret:/run/scalar-db
       - db-admin:/run/scalar-db-admin
+      - db-initdb:/docker-entrypoint-initdb.d
       - rsyslog-queue:/var/spool/rsyslog
 
   db:
@@ -62,10 +63,9 @@ services:
       - pgdata:/var/lib/postgresql/data
       - db-secret:/run/scalar-db:ro
       - db-admin:/run/scalar-db-admin:ro
-      - type: bind
-        source: ./deploy/docker/initdb
-        target: /docker-entrypoint-initdb.d
-        read_only: true
+      # Filled by init from the image, not bound from the checkout: postgres (uid 999)
+      # cannot read a checkout made with a umask like 007.
+      - db-initdb:/docker-entrypoint-initdb.d:ro
     networks: [backend]
     security_opt: ["no-new-privileges:true"]
     healthcheck:
@@ -177,5 +177,6 @@ volumes:
   run:
   db-secret:
   db-admin:
+  db-initdb:
   pgdata:
   rsyslog-queue:
