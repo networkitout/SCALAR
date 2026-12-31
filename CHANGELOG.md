@@ -9,6 +9,16 @@ configuration, so every older build is reported as vulnerable: expect new exposu
 after upgrading. The bulletins' other CVEs, mostly for features SCALAR does not detect, are described in
 comments in `cve_builds.yaml`.
 
+**Acknowledging findings.** Notification emails told responders to run `scalar findings ack`,
+which did not exist, and printed the raw dedup key, whose `|` characters a shell would treat as
+pipes. The command now exists and takes a short hexadecimal id:
+
+- `scalar findings ack <id> [--note "..."]` records who reviewed a finding and when. It does
+  not mute anything: a recurrence is delivered as before and shows as unacknowledged.
+- `scalar findings` shows each id and acknowledgement; `--unacked` lists only open findings.
+  `--json` adds `ack_id` and `acknowledged`.
+- The `finding_acks` table is created automatically and follows `retention.findings_days`.
+
 **Dependencies.** `requirements.lock` is regenerated to match the minimum versions in
 `pyproject.toml` (psycopg 3.3.10 or later).
 

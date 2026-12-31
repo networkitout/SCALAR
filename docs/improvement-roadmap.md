@@ -135,7 +135,7 @@ Each item is high impact and roughly M effort. The order is the recommended buil
 - Capture volatile evidence automatically when a critical finding fires. *(gap-alert-triggered-volatile-capture)*
 
 **Triage and response**
-- **Missing `findings ack`:** the email footer tells responders to run it, but it does not exist. Add an ack/assign/resolve/false-positive/suppress lifecycle on top of the existing RBAC and audit trail. *(alert-no-triage-lifecycle)*
+- **Finding lifecycle:** `scalar findings ack` now exists (it records the reviewer and mutes nothing). Still to do: show and set acknowledgements in the dashboard, and add assign/resolve/false-positive/suppress on top of the existing RBAC and audit trail. *(alert-no-triage-lifecycle)*
 - A per-device compromise assessment status, *clean / unknown / suspicious*, with "unknown" whenever telemetry is missing, plus per-device compound escalation. *(alert-no-compromise-assessment, alert-no-compound-escalation)*
 - Response guidance: post-patch session kills, "preserve evidence before patching" (CISA 2026-09-27 and CTX694799), and IR evidence bundles with archive hash-chain references. *(alert-response-guidance-gaps, alert-evidence-bundle)*
 - Stateful findings (exposure, health) should send "resolved" instead of re-paging CRITICAL every day. *(alert-stateful-findings-repage)*

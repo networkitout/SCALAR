@@ -8,6 +8,7 @@ from sqlalchemy import create_engine
 from typer.testing import CliRunner
 
 from scalar.cli import main as cli
+from scalar.notify.formats import email_body
 from scalar.secrets.vault import Vault, generate_key
 from scalar.store.database import Database
 
@@ -262,6 +263,33 @@ def test_database_init_and_notification_queue(cfg_path: Path, monkeypatch: pytes
     result = runner.invoke(cli.app, [*base, "findings", "--json"])
     assert result.exit_code == 0
     assert json.loads(result.output)[0]["rule_id"] == "notification-test"
+
+
+def test_findings_ack_with_the_command_from_the_email(cfg_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = create_engine(f"sqlite:///{cfg_path.parent / 'index.db'}")
+    monkeypatch.setattr(cli, "_database", lambda cfg: Database(engine))
+    monkeypatch.setattr(cli, "_actor", lambda: "alice@host")
+    base = ["--config", str(cfg_path)]
+    Database(engine).initialize()
+    assert runner.invoke(cli.app, [*base, "notify", "test"]).exit_code == 0
+    body = email_body(Database(engine).pending()[0].finding)
+    command = body.splitlines()[-1].removeprefix("Acknowledge with: scalar ").split()
+
+    result = runner.invoke(cli.app, [*base, *command, "--note", "expected"])
+    assert result.exit_code == 0, result.output
+    assert "Acknowledged 1 finding(s) of notification-test on fleet" in result.output
+    # listing options still work now that `findings` is a command group
+    result = runner.invoke(cli.app, [*base, "findings", "--days", "1", "--json"])
+    ack = json.loads(result.output)[0]["acknowledged"]
+    assert ack["by"] == "alice@host" and ack["note"] == "expected"
+    result = runner.invoke(cli.app, [*base, "findings"])
+    assert "[acknowledged by alice@host]" in result.output and command[-1] in result.output
+    result = runner.invoke(cli.app, [*base, "findings", "--unacked", "--json"])
+    assert json.loads(result.output) == []
+
+    result = runner.invoke(cli.app, [*base, "findings", "ack", "0" * 16])
+    assert result.exit_code == 1 and "no stored finding" in result.output
 
 
 def test_status_reports_stale_daemon(cfg_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

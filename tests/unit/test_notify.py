@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -156,6 +157,12 @@ def test_slack_text_cannot_trigger_mentions_or_links() -> None:
     text = formats.slack_payload(finding)["text"]
     assert "<" not in text and ">" not in text
     assert "&lt;!channel&gt;" in text and "&amp;" in text
+
+
+def test_email_ack_command_is_safe_to_paste_into_a_shell() -> None:
+    body = formats.email_body(finding(key="rule|dev|$(reboot); `id` > /tmp/x"))
+    command = body.splitlines()[-1].removeprefix("Acknowledge with: ")
+    assert re.fullmatch(r"scalar findings ack [0-9a-f]{16}", command)
 
 
 def test_email_subject_stays_a_single_header_line() -> None:

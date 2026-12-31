@@ -721,6 +721,8 @@ head, and command output under your incident-handling procedure.
 ```bash
 sudo -u scalar scalar status --json
 sudo -u scalar scalar findings --days 7 --min-severity medium
+sudo -u scalar scalar findings --unacked   # findings nobody has reviewed yet
+sudo -u scalar scalar findings ack <id> --note "planned change"   # records it; mutes nothing
 sudo -u scalar scalar config history ns-gw-01
 sudo -u scalar scalar config history ns-gw-01 --show 3
 sudo -u scalar scalar search CMD_EXECUTED ns-gw-01 --days 7
