@@ -801,7 +801,8 @@ def test_admin_api_enforces_roles_before_daemon_call(web, role: str, action: str
 
     class Control:
         async def call(self, actor, action, parameters=None):  # type: ignore[no-untyped-def]
-            calls.append((actor, action))
+            if action != "account.signin":
+                calls.append((actor, action))
             return {"ok": True}
 
     with TestClient(create_app(cfg, database, control=Control())) as client:

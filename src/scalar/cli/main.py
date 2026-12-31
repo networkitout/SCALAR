@@ -165,6 +165,23 @@ def web_user_set(username: str,
     typer.echo(f"Web account {username!r} saved. Existing sessions for this user are invalidated.")
 
 
+@web_app.command("mfa-reset")
+def web_mfa_reset(username: str,
+                  service_user: Annotated[str, typer.Option()] = "scalar") -> None:
+    """Turn off authenticator codes and remove the passkeys of a user who lost them."""
+    from scalar.web.auth import AuthenticationError, User, change_user
+
+    path = _cfg().paths.state_dir / "web-users.json"
+    try:
+        change_user(path, username, User.without_second_factors)
+    except AuthenticationError as exc:
+        _fail(str(exc))
+    _chown_service(path, service_user)
+    _chown_service(path.with_suffix(".lock"), service_user)
+    typer.echo(f"{username!r} signs in with the password alone until a second factor is set up "
+               "again. Existing sessions for this user are invalidated.")
+
+
 @web_app.command("serve")
 def web_serve(
     container: Annotated[bool, typer.Option(
@@ -646,6 +663,9 @@ def vault_restore(backup: Path,
 @vault_app.command("rekey")
 def vault_rekey(escrow_out: Path) -> None:
     """Replace the master key, re-encrypt every entry, write a new escrow file."""
+    from scalar.web.auth import AuthenticationError
+    from scalar.web.mfa import reseal_accounts
+
     cfg = _cfg()
     old_key = _load_sealed_key(cfg)
     vault = Vault.open(cfg.paths.vault, old_key)
@@ -673,6 +693,11 @@ def vault_rekey(escrow_out: Path) -> None:
     except (CredentialError, OSError) as exc:
         escrow_out.unlink(missing_ok=True)
         undo(f"could not store the new vault key: {exc}")
+    try:
+        reseal_accounts(cfg.paths.state_dir / "web-users.json", old_key, new_key)
+    except (AuthenticationError, OSError, ValueError) as exc:
+        typer.echo(f"Warning: dashboard authenticator codes were not carried over ({exc}). Reset "
+                   "the affected users: scalar web mfa-reset <user>", err=True)
     typer.echo(f"Rekeyed to key id {new_vault.key_id}. Restart scalar. "
                f"Old escrow files no longer work; store {escrow_out} offline.")
 

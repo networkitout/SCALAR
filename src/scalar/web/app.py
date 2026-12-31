@@ -1,11 +1,13 @@
 """Authenticated, local-first monitoring API and packaged browser application."""
 
 import asyncio
+import contextlib
 import hmac
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol
@@ -28,7 +30,16 @@ from scalar.detect.severity import Severity
 from scalar.store.database import Database
 from scalar.trace.dns import HostResolver, resolve_host
 from scalar.trace.resolve import ServerQuery, UrlQuery, parse_server_query, parse_url_query
-from scalar.web.auth import AuthenticationError, AuthStore, LoginThrottled, Session, load_users
+from scalar.web import mfa, passkeys
+from scalar.web.auth import (
+    AuthenticationError,
+    AuthStore,
+    LoginExpired,
+    LoginThrottled,
+    Session,
+    User,
+    load_accounts,
+)
 from scalar.web.data import WebData
 
 COOKIE = "scalar_session"
@@ -38,6 +49,33 @@ STATIC = Path(__file__).parent / "static"
 class LoginBody(BaseModel):
     username: str = Field(min_length=1, max_length=64)
     password: SecretStr = Field(min_length=1, max_length=256)
+
+
+class LoginCodeBody(BaseModel):
+    token: str = Field(min_length=1, max_length=128)
+    code: str = Field(min_length=1, max_length=64)
+
+
+class PasskeyLoginBody(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+    credential: dict[str, Any]
+
+
+class CodeBody(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+
+
+class PasskeyStartBody(BaseModel):
+    code: str = Field(default="", max_length=64)
+
+
+class PasskeyBody(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    credential: dict[str, Any]
+
+
+class PasskeyIdentity(BaseModel):
+    id: str = Field(min_length=1, max_length=2048)
 
 
 class AdminBody(BaseModel):
@@ -148,6 +186,69 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
             raise HTTPException(403, "Session verification failed")
         return current
 
+    def fresh(current: Annotated[Session, Depends(mutation)]) -> Session:
+        if time.monotonic() - current.authenticated_at > 600:
+            raise HTTPException(428, "Reauthentication required")
+        return current
+
+    background: set[asyncio.Task[None]] = set()
+
+    def record_sign_in(username: str, method: str, *, failed: bool = False) -> None:
+        """Audit a sign-in through the daemon. The response does not wait for it: monitoring
+        stays reachable without the daemon, and timing does not tell which accounts exist.
+        Unknown names are left out, since a password typed into the wrong field ends up there."""
+        if auth.account(username) is None:
+            return
+
+        async def send() -> None:
+            with contextlib.suppress(ControlError, OSError):
+                await administration.call(
+                    username, "account.signin.failed" if failed else "account.signin",
+                    {"method": method})
+
+        task = asyncio.create_task(send())
+        background.add(task)
+        task.add_done_callback(background.discard)
+
+    def start_session(request: Request, response: Response, token: str,
+                      current: Session) -> dict[str, str]:
+        response.set_cookie(
+            COOKIE,
+            token,
+            httponly=True,
+            secure=cfg.web.require_https or request.url.scheme == "https",
+            samesite="strict",
+            max_age=cfg.web.session_hours * 3600,
+            path="/",
+        )
+        return {"username": current.username, "csrf": current.csrf}
+
+    def passkey_site(request: Request) -> passkeys.Site | None:
+        return passkeys.site(cfg.web.public_url or str(request.base_url))
+
+    def require_site(request: Request) -> passkeys.Site:
+        where = passkey_site(request)
+        if where is None:
+            raise HTTPException(409, "Passkeys need HTTPS with a host name, or localhost")
+        return where
+
+    def own_account(current: Session) -> User:
+        user = auth.account(current.username)
+        if user is None:
+            raise HTTPException(401, "Sign in required")
+        return user
+
+    async def check_code(current: Session, action: str, code: str) -> dict[str, Any]:
+        auth.count_code(current.username)
+        result = await administration.call(current.username, action, {"code": code})
+        auth.code_accepted(current.username)
+        return result
+
+    @app.exception_handler(LoginThrottled)
+    async def throttled(_request: Request, error: LoginThrottled) -> JSONResponse:
+        return JSONResponse({"detail": str(error)}, status_code=429,
+                            headers={"Retry-After": "300"})
+
     @app.exception_handler(SQLAlchemyError)
     async def database_error(_request: Request, _error: SQLAlchemyError) -> JSONResponse:
         return JSONResponse(
@@ -163,34 +264,76 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
         return JSONResponse({"detail": str(error)}, status_code=error.status)
 
     @app.get("/api/auth")
-    def auth_status() -> dict[str, Any]:
+    def auth_status(request: Request) -> dict[str, Any]:
         try:
-            configured = bool(load_users(auth.path))
+            users = [user for user in load_accounts(auth.path).values() if user.enabled]
         except (OSError, ValueError):
-            configured = False
-        return {"configured": configured or demo, "demo": demo}
+            users = []
+        where = passkey_site(request)
+        return {"configured": bool(users) or demo, "demo": demo,
+                "passkeys": where is not None and any(
+                    key.rp_id == where.rp_id for user in users for key in user.passkeys)}
 
     @app.post("/api/login")
-    def login(body: LoginBody, request: Request, response: Response) -> dict[str, str]:
+    async def login(body: LoginBody, request: Request, response: Response) -> dict[str, Any]:
         remote = request.client.host if request.client else "local"
         try:
-            token, current = auth.login(body.username, body.password.get_secret_value(), remote)
-        except LoginThrottled as exc:
-            raise HTTPException(429, str(exc), headers={"Retry-After": "300"}) from None
+            token, current = await asyncio.to_thread(
+                auth.login, body.username, body.password.get_secret_value(), remote)
+        except LoginThrottled:
+            raise
         except AuthenticationError:
+            record_sign_in(body.username, "password", failed=True)
             raise HTTPException(401, "Invalid username or password") from None
         except (OSError, ValueError):
             raise HTTPException(503, "Web authentication is unavailable") from None
-        response.set_cookie(
-            COOKIE,
-            token,
-            httponly=True,
-            secure=cfg.web.require_https or request.url.scheme == "https",
-            samesite="strict",
-            max_age=cfg.web.session_hours * 3600,
-            path="/",
-        )
-        return {"username": current.username, "csrf": current.csrf}
+        if current is None:
+            return {"code_required": True, "token": token}
+        record_sign_in(current.username, "password")
+        return start_session(request, response, token, current)
+
+    @app.post("/api/login/code")
+    async def login_code(body: LoginCodeBody, request: Request,
+                         response: Response) -> dict[str, Any]:
+        remote = request.client.host if request.client else "local"
+        try:
+            username = auth.submit_code(body.token)
+            used = await administration.call(username, "account.code", {"code": body.code})
+            token, current = auth.complete(body.token, remote)
+        except LoginExpired as exc:
+            raise HTTPException(401, str(exc).capitalize()) from None
+        record_sign_in(username, "password+code")
+        return {**start_session(request, response, token, current), **used}
+
+    @app.post("/api/login/passkey/start")
+    async def passkey_login_start(request: Request) -> dict[str, Any]:
+        options, challenge = passkeys.sign_in_options(require_site(request))
+        return {"token": auth.seal_challenge(challenge), "options": options}
+
+    @app.post("/api/login/passkey")
+    async def passkey_login(body: PasskeyLoginBody, request: Request,
+                            response: Response) -> dict[str, Any]:
+        where = require_site(request)
+        remote = request.client.host if request.client else "local"
+        auth.admit(remote)
+        challenge = auth.open_challenge(body.token)
+        if challenge is None:
+            raise HTTPException(401, "Sign-in expired; try again")
+        found = auth.passkey(str(body.credential.get("id", "")))
+        if found is None:
+            raise HTTPException(401, "This passkey is not registered here")
+        username, user, key = found
+        try:
+            auth.sign_count(key, passkeys.verify(where, body.credential, challenge, key,
+                                                 auth.sign_count(key)))
+        except AuthenticationError as exc:
+            record_sign_in(username, "passkey", failed=True)
+            raise HTTPException(401, str(exc).capitalize()) from None
+        if not auth.spend_challenge(body.token):
+            raise HTTPException(401, "Sign-in expired; try again")
+        token, current = auth.grant(username, user, remote, second_factor=True)
+        record_sign_in(username, "passkey")
+        return start_session(request, response, token, current)
 
     @app.get("/api/session")
     def whoami(current: Annotated[Session, Depends(session)]) -> dict[str, Any]:
@@ -208,11 +351,91 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
         try:
             auth.reauthenticate(request.cookies.get(COOKIE, ""), body.password.get_secret_value(),
                                 request.client.host if request.client else "local")
-        except LoginThrottled as exc:
-            raise HTTPException(429, str(exc)) from None
+        except LoginThrottled:
+            raise
         except AuthenticationError:
             raise HTTPException(403, "Password verification failed") from None
         return {"verified": True}
+
+    @app.get("/api/account/security")
+    def account_security(request: Request,
+                         current: Annotated[Session, Depends(session)]) -> dict[str, Any]:
+        where = passkey_site(request)
+        user = User("") if demo else own_account(current)
+        return {
+            "totp": user.totp is not None,
+            "recovery_remaining": len(user.recovery_codes),
+            "passkeys_available": where is not None,
+            "passkeys": [{"id": key.id, "name": key.name, "created": key.created,
+                          "host": key.rp_id, "usable": where is not None
+                          and key.rp_id == where.rp_id} for key in user.passkeys],
+        }
+
+    @app.post("/api/account/totp/start")
+    def totp_start(request: Request,
+                   current: Annotated[Session, Depends(fresh)]) -> dict[str, str]:
+        if own_account(current).totp is not None:
+            raise HTTPException(409, "Authenticator codes are already on")
+        secret = mfa.new_secret()
+        auth.hold("totp", request.cookies[COOKIE], secret, 600)
+        return {"secret": secret, "image": mfa.setup_image(secret, current.username)}
+
+    @app.post("/api/account/totp/enable")
+    async def totp_enable(body: CodeBody, request: Request,
+                          current: Annotated[Session, Depends(fresh)]) -> dict[str, Any]:
+        token = request.cookies[COOKIE]
+        secret = auth.held("totp", token)
+        if secret is None:
+            raise HTTPException(409, "The setup expired; start again")
+        result = await administration.call(current.username, "account.totp.enable",
+                                           {"secret": secret, "code": body.code})
+        auth.held("totp", token, remove=True)
+        auth.second_factor_added(token, current)
+        return {**result, "signed_out": auth.logout_others(token)}
+
+    @app.post("/api/account/totp/disable")
+    async def totp_disable(body: CodeBody,
+                           current: Annotated[Session, Depends(fresh)]) -> dict[str, bool]:
+        await check_code(current, "account.totp.disable", body.code)
+        return {"disabled": True}
+
+    @app.post("/api/account/passkeys/start")
+    async def passkey_start(body: PasskeyStartBody, request: Request,
+                            current: Annotated[Session, Depends(fresh)]) -> dict[str, Any]:
+        where, user = require_site(request), own_account(current)
+        if user.totp is not None:
+            # A passkey signs in without a code, so adding one has to prove the code.
+            if not body.code:
+                raise HTTPException(422, "Enter an authenticator or recovery code")
+            await check_code(current, "account.code", body.code)
+        options, challenge = passkeys.registration_options(where, current.username, user)
+        auth.hold("passkey-add", request.cookies[COOKIE], challenge)
+        return options
+
+    @app.post("/api/account/passkeys/add")
+    async def passkey_add(body: PasskeyBody, request: Request,
+                          current: Annotated[Session, Depends(fresh)]) -> dict[str, Any]:
+        where = require_site(request)
+        challenge = auth.held("passkey-add", request.cookies[COOKIE], remove=True)
+        if challenge is None:
+            raise HTTPException(409, "The setup expired; start again")
+        try:
+            key = passkeys.register(where, body.credential, challenge, body.name)
+        except AuthenticationError as exc:
+            raise HTTPException(400, str(exc).capitalize()) from None
+        return await administration.call(current.username, "account.passkey.add", asdict(key))
+
+    @app.post("/api/account/passkeys/remove")
+    async def passkey_remove(body: PasskeyIdentity,
+                             current: Annotated[Session, Depends(fresh)]) -> dict[str, Any]:
+        name = next((key.name for key in own_account(current).passkeys if key.id == body.id), "")
+        return await administration.call(current.username, "account.passkey.remove",
+                                         {"id": body.id, "name": name})
+
+    @app.post("/api/account/sessions/end-others")
+    def end_other_sessions(request: Request,
+                           _current: Annotated[Session, Depends(mutation)]) -> dict[str, int]:
+        return {"signed_out": auth.logout_others(request.cookies[COOKIE])}
 
     @app.post("/api/admin/action")
     async def admin_action(body: AdminBody, request: Request,

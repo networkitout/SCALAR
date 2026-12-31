@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -52,7 +53,16 @@ from scalar.store.database import Database
 from scalar.store.snapshots import FileSnapshotStore, approve_config
 from scalar.transport.nitro import AuthRejected, NitroError, PermissionDenied
 from scalar.transport.tls import PinMismatch, fetch_peer_cert
-from scalar.web.auth import AuthenticationError, Role, load_accounts, update_user
+from scalar.web import mfa
+from scalar.web.auth import (
+    AuthenticationError,
+    Passkey,
+    Role,
+    User,
+    change_user,
+    load_accounts,
+    update_user,
+)
 
 _DEVICE_LOCKED = ("nsip", "ca_bundle", "nitro_port", "nitro_credential", "sweep_credential",
                   "ssh_hostkey", "mode")
@@ -100,6 +110,7 @@ ADMIN_ACTIONS = frozenset(
         "users.list",
         "users.save",
         "users.delete",
+        "users.mfa.reset",
         "credentials.list",
         "credentials.save",
         "credentials.delete",
@@ -144,6 +155,19 @@ OPERATOR_ACTIONS = frozenset(
     }
 )
 SELF_ACTIONS = frozenset({"account.password"})
+# Requests of the web process itself, for the account signing in or changing its own second
+# factors. The dashboard's generic action endpoint refuses them.
+ACCOUNT_ACTIONS = frozenset(
+    {
+        "account.signin",
+        "account.signin.failed",
+        "account.code",
+        "account.totp.enable",
+        "account.totp.disable",
+        "account.passkey.add",
+        "account.passkey.remove",
+    }
+)
 READ_ACTIONS = frozenset(
     {
         "settings.get",
@@ -186,6 +210,32 @@ class UserUpdate(Named):
     role: Role = "viewer"
     enabled: bool = True
     create: bool = False
+
+
+class SignIn(Parameters):
+    method: Literal["password", "password+code", "passkey"]
+
+
+class CodeCheck(Parameters):
+    code: str = Field(min_length=1, max_length=64)
+
+
+class TotpEnrollment(CodeCheck):
+    secret: SecretStr = Field(max_length=64)
+
+
+class PasskeyEnrollment(Parameters):
+    name: str = Field(min_length=1, max_length=64)
+    id: str = Field(max_length=2048)
+    public_key: str = Field(max_length=4096)
+    sign_count: int = Field(ge=0)
+    created: str
+    rp_id: str
+
+
+class PasskeyRemoval(Parameters):
+    id: str = Field(max_length=2048)
+    name: str = Field(max_length=64)  # for the audit record
 
 
 class CredentialUpdate(Named):
@@ -335,7 +385,8 @@ class Administration:
                request_id: str = "", duration_ms: float | None = None,
                error: ControlError | None = None, error_type: str | None = None) -> None:
         self.audit_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        target = next((request.parameters[key] for key in ("name", "device", "finding")
+        target = next((request.parameters[key] for key in ("name", "device", "finding",
+                                                               "method")
                        if key in request.parameters), None)
         document = {
             "at": datetime.now(UTC).isoformat(),
@@ -355,7 +406,9 @@ class Administration:
             os.fsync(stream.fileno())
 
     async def execute(self, request: ControlRequest) -> dict[str, Any]:
-        async with self._lock:
+        # A sign-in must not wait for a long device operation; the user file has its own lock.
+        async with (contextlib.nullcontext() if request.action in ACCOUNT_ACTIONS
+                    else self._lock):
             started = time.monotonic()
             request_id = uuid.uuid4().hex
 
@@ -377,14 +430,19 @@ class Administration:
                     or (
                         request.action in OPERATOR_ACTIONS and account.role in ("admin", "operator")
                     )
-                    or request.action in SELF_ACTIONS
+                    or request.action in SELF_ACTIONS | ACCOUNT_ACTIONS
                 )
             )
             if not permitted:
                 error = ControlError("This operation is not permitted for your account", 403)
                 await record("denied", error, "AuthorizationError")
                 raise error
-            await record("requested")
+            if request.action == "account.signin.failed":
+                SignIn.model_validate(request.parameters)
+                await record("rejected")
+                return {"recorded": True}
+            if request.action != "account.signin":
+                await record("requested")
             try:
                 result = await self._dispatch(request)
             except ValidationError as exc:
@@ -448,6 +506,8 @@ class Administration:
                 password=parameters.password.get_secret_value(),
             )
             return {"changed": True, "sign_in_required": True}
+        if action in ACCOUNT_ACTIONS:
+            return await asyncio.to_thread(self._account, request.actor, action, values)
         if action in self.callbacks:
             Parameters.model_validate(values)
             result = await self.callbacks[action]()
@@ -520,7 +580,8 @@ class Administration:
             users = await asyncio.to_thread(load_accounts, self.users_path)
             return {
                 "items": [
-                    {"name": name, "role": user.role, "enabled": user.enabled}
+                    {"name": name, "role": user.role, "enabled": user.enabled,
+                     "totp": user.totp is not None, "passkeys": len(user.passkeys)}
                     for name, user in sorted(users.items())
                 ]
             }
@@ -550,6 +611,13 @@ class Administration:
                 raise ControlError("You cannot delete your own account", 409)
             await asyncio.to_thread(update_user, self.users_path, parameters.name, remove=True)
             return {"deleted": parameters.name}
+        if action == "users.mfa.reset":
+            parameters = Named.model_validate(values)
+            if parameters.name == request.actor:
+                raise ControlError("Change your own two-factor settings under My account", 409)
+            await asyncio.to_thread(change_user, self.users_path, parameters.name,
+                                    User.without_second_factors)
+            return {"reset": parameters.name}
         if action == "credentials.list":
             Parameters.model_validate(values)
             return await asyncio.to_thread(self._credentials)
@@ -803,6 +871,86 @@ class Administration:
             await asyncio.to_thread(self.database.save_finding, finding, targets)
             return {"queued": targets}
         raise ControlError("Operation is unavailable in this daemon", 501)
+
+    def _account(self, username: str, action: str, values: dict[str, Any]) -> dict[str, Any]:
+        """Sign-in records and second factors of the account that ``username`` is using."""
+        if action == "account.signin":
+            SignIn.model_validate(values)
+            return {"recorded": True}
+        if action == "account.passkey.add":
+            passkey = Passkey(**PasskeyEnrollment.model_validate(values).model_dump())
+
+            def add(user: User) -> User:
+                if len(user.passkeys) >= 10:
+                    raise ControlError("An account can have at most ten passkeys", 409)
+                if any(key.id == passkey.id for key in user.passkeys):
+                    raise ControlError("This passkey is already registered", 409)
+                return user.replace(passkeys=(*user.passkeys, passkey))
+
+            change_user(self.users_path, username, add)
+            return {"added": passkey.name}
+        if action == "account.passkey.remove":
+            removal = PasskeyRemoval.model_validate(values)
+
+            def drop(user: User) -> User:
+                kept = tuple(key for key in user.passkeys if key.id != removal.id)
+                if len(kept) == len(user.passkeys):
+                    raise ControlError("Passkey not found", 404)
+                return user.replace(passkeys=kept)
+
+            change_user(self.users_path, username, drop)
+            return {"removed": True}
+        try:
+            vault_key = self.rt.provider.key
+        except (CredentialError, OSError):
+            raise ControlError("Authenticator codes cannot be checked: the daemon has no vault "
+                               "key", 503) from None
+        if action == "account.totp.enable":
+            enrollment = TotpEnrollment.model_validate(values)
+            secret = enrollment.secret.get_secret_value()
+            registry.register(secret)
+            step = mfa.match_step(secret, enrollment.code.strip(), 0)
+            if step is None:
+                raise ControlError("Wrong code. Check the clock of your device and try again", 403)
+            codes = mfa.new_recovery_codes()
+
+            def enable(user: User) -> User:
+                if user.totp is not None:
+                    raise ControlError("Authenticator codes are already on", 409)
+                return user.replace(totp=mfa.seal(vault_key, username, secret), totp_step=step,
+                                    recovery_codes=tuple(map(mfa.recovery_digest, codes)))
+
+            change_user(self.users_path, username, enable)
+            return {"recovery_codes": codes}
+        code = CodeCheck.model_validate(values).code
+        used: dict[str, Any] = {}
+
+        def consume(user: User) -> User:
+            if user.totp is None:
+                raise ControlError("Authenticator codes are off for this account", 409)
+            digest = mfa.recovery_digest(code)
+            if digest in user.recovery_codes:
+                rest = tuple(item for item in user.recovery_codes if item != digest)
+                used.update(method="recovery", recovery_remaining=len(rest))
+                changed = user.replace(recovery_codes=rest)
+            else:
+                try:
+                    secret = mfa.unseal(vault_key, username, user.totp)
+                except AuthenticationError:
+                    raise ControlError(
+                        "This account's authenticator secret does not match the vault key. An "
+                        "administrator has to reset its two-factor sign-in", 503) from None
+                step = mfa.match_step(secret, "".join(code.split()), user.totp_step)
+                if step is None:
+                    raise ControlError("Wrong code", 403)
+                used.update(method="totp", recovery_remaining=len(user.recovery_codes))
+                changed = user.replace(totp_step=step)
+            if action == "account.totp.disable":
+                return changed.replace(totp=None, totp_step=0, recovery_codes=())
+            return changed
+
+        change_user(self.users_path, username, consume)
+        return used
 
     def _targets(self, finding: Finding) -> list[str]:
         return [

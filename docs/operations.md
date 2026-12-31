@@ -55,10 +55,46 @@ path can read or inject log lines, so the syslog network is part of the trust bo
 
 ## Dashboard authentication
 
-The dashboard has local accounts only (no MFA or SSO). If it is reachable beyond loopback,
-put it behind an HTTPS reverse proxy that enforces your organization's authentication (SSO or
-client certificates), set `web.public_url`, and make the proxy overwrite `X-Forwarded-For`.
-Login attempts are throttled per source address and per username.
+The dashboard has local accounts, with authenticator codes and passkeys as an option for each
+user; there is no SSO. If it is reachable beyond loopback, put it behind an HTTPS reverse proxy,
+set `web.public_url`, and make the proxy overwrite `X-Forwarded-For`. Have the proxy enforce
+your organization's authentication (SSO or client certificates) as well if you have it. Login
+attempts are throttled per source address and per username.
+
+### Two-factor sign-in
+
+Every user sets this up under **My account**; SCALAR does not force it. **Users** shows who has
+it.
+
+- **Authenticator codes** (any TOTP app): sign-in asks for a six-digit code after the password.
+  A code works once. Setup shows ten recovery codes, each good for one sign-in without the app;
+  they are stored as hashes and shown only then. Turning codes on signs out the user's other
+  sessions, and turning them off needs a code. Ten wrong codes lock the account's code step for
+  15 minutes.
+- **Passkeys** (fingerprint, face, device PIN or security key): sign in without a password or
+  code. They need HTTPS with a host name (`web.public_url`) or `http://localhost`; browsers do
+  not offer them on an IP address or with `web.allow_http`. A passkey belongs to the host name
+  it was added on, so changing `web.public_url` to another host means adding passkeys again. If
+  codes are on, adding a passkey needs one.
+
+Codes are checked by the monitoring service, which has the vault key; the dashboard does not.
+While that service is down, users with codes can only sign in with a passkey. Codes depend on
+the time, so keep the server's clock synchronized.
+
+If a user loses their devices, an administrator resets them under **Users**. For the last
+administrator, use the server:
+
+```bash
+sudo scalar web mfa-reset admin                                # native
+sudo docker compose exec scalar scalar web mfa-reset admin     # Docker
+```
+
+`vault rekey` carries the codes over to the new key. If the user file is restored next to a
+different vault key, codes stop working: reset the affected users.
+
+Sign-ins and failed attempts are in the administration audit log, except for names that are not
+an account. A release without this feature refuses the user file once somebody has turned on
+codes or added a passkey; run `web mfa-reset` for those users before going back to one.
 
 ## Production rollout (there is no lab appliance)
 

@@ -19,14 +19,16 @@ const AdminUI = (() => {
   const errorBox = (error) => notice(error.message || String(error), true);
   const primary = (label, symbol, action, disabled = false) => element("button", { type: "button", class: "primary-button", onclick: action, disabled }, [icon(symbol), label]);
 
-  async function call(action, parameters = {}) {
-    try { return await api("admin/action", { method: "POST", body: JSON.stringify({ action, parameters }) }); }
+  async function send(path, body = {}) {
+    const options = { method: "POST", body: JSON.stringify(body) };
+    try { return await api(path, options); }
     catch (error) {
       if (error.status !== 428) throw error;
       await reauthenticate();
-      return api("admin/action", { method: "POST", body: JSON.stringify({ action, parameters }) });
+      return api(path, options);
     }
   }
+  const call = (action, parameters = {}) => send("admin/action", { action, parameters });
 
   function field(label, type = "text", value = "", options = {}) {
     const id = `admin-field-${++fieldSequence}`;
@@ -53,7 +55,7 @@ const AdminUI = (() => {
     const submit = element("button", { type: "submit", class: options.danger ? "danger-button" : "primary-button", text: submitLabel });
     const close = () => modal.close();
     modal.append(element("header", { class: "dialog-header" }, [element("h2", { text: title }), iconButton("x", "Close dialog", close)]));
-    form.append(...children, messages, element("div", { class: "form-actions" }, [element("button", { type: "button", class: "secondary-button", onclick: close, text: "Cancel" }), submit]));
+    form.append(...children, messages, element("div", { class: "form-actions" }, [options.acknowledge ? null : element("button", { type: "button", class: "secondary-button", onclick: close, text: "Cancel" }), submit]));
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (!form.reportValidity()) return;
@@ -166,8 +168,8 @@ const AdminUI = (() => {
   async function users() {
     if (!isAdmin()) return empty("Administrator access required", "Your account cannot manage users.", "lock-keyhole");
     const data = await call("users.list");
-    const rows = data.items.map((user) => element("tr", {}, [element("td", { text: user.name }), element("td", {}, [badge(user.role)]), element("td", {}, [badge(user.enabled ? "online" : "disabled")]), element("td", { class: "row-actions" }, [iconButton("user-pen", `Edit user ${user.name}`, () => userForm(user), state.session.demo), iconButton("trash-2", `Delete user ${user.name}`, () => confirmAction("Delete user?", `Delete ${user.name} and revoke their sessions?`, async () => { await call("users.delete", { name: user.name }); toast("User deleted"); loadView(); }, "Delete user", true), state.session.demo || user.name === state.session.username)])]));
-    return element("div", {}, [heading("Users", "Web accounts and access roles", [primary("Add user", "user-plus", () => userForm(), state.session.demo)]), table(["Username", "Role", "Status", "Actions"], rows)]);
+    const rows = data.items.map((user) => element("tr", {}, [element("td", { text: user.name }), element("td", {}, [badge(user.role)]), element("td", {}, [badge(user.enabled ? "online" : "disabled")]), element("td", { text: [user.totp ? "Codes" : null, user.passkeys ? `${user.passkeys} passkey${user.passkeys > 1 ? "s" : ""}` : null].filter(Boolean).join(", ") || "Off" }), element("td", { class: "row-actions" }, [iconButton("user-pen", `Edit user ${user.name}`, () => userForm(user), state.session.demo), iconButton("shield-off", `Reset two-factor sign-in for ${user.name}`, () => confirmAction("Reset two-factor sign-in?", `Turn off authenticator codes, remove the passkeys of ${user.name} and end their sessions? Until they set it up again, the password alone signs them in.`, async () => { await call("users.mfa.reset", { name: user.name }); toast("Two-factor sign-in reset"); loadView(); }, "Reset", true), state.session.demo || user.name === state.session.username || !(user.totp || user.passkeys)), iconButton("trash-2", `Delete user ${user.name}`, () => confirmAction("Delete user?", `Delete ${user.name} and revoke their sessions?`, async () => { await call("users.delete", { name: user.name }); toast("User deleted"); loadView(); }, "Delete user", true), state.session.demo || user.name === state.session.username)])]));
+    return element("div", {}, [heading("Users", "Web accounts and access roles", [primary("Add user", "user-plus", () => userForm(), state.session.demo)]), table(["Username", "Role", "Status", "Two-factor", "Actions"], rows)]);
   }
 
   function userForm(user = null) {
@@ -435,14 +437,72 @@ const AdminUI = (() => {
     return root;
   }
 
+  const codeField = (label = "Authenticator or recovery code") => {
+    const code = field(label, "text", "", { required: true, maxLength: 64 });
+    code.input.autocomplete = "one-time-code";
+    return code;
+  };
+
+  function showRecoveryCodes(codes) {
+    const text = codes.join("\n");
+    const link = element("a", { class: "secondary-button", download: "scalar-recovery-codes.txt", href: `data:text/plain;charset=utf-8,${encodeURIComponent(`${text}\n`)}` }, [icon("download"), "Download"]);
+    dialog("Save your recovery codes", [
+      element("p", { class: "confirmation-text", text: "Each code signs you in once if you lose your authenticator. They are not shown again." }),
+      element("ul", { class: "recovery-codes mono" }, codes.map((code) => element("li", { text: code }))), link,
+    ], "I saved these codes", async () => {}, { acknowledge: true, onClose: loadView });
+  }
+
+  async function enableCodes() {
+    const setup = await send("account/totp/start");
+    const code = codeField("Code from the app");
+    dialog("Set up authenticator codes", [
+      element("p", { class: "confirmation-text", text: "Scan the image with an authenticator app, or enter the key by hand, then type the code it shows." }),
+      element("img", { class: "totp-image", src: setup.image, alt: "QR code for the authenticator app" }),
+      element("p", { class: "mono totp-secret", text: setup.secret.match(/.{1,4}/g).join(" ") }), code.wrapper,
+    ], "Turn on", async () => { showRecoveryCodes((await send("account/totp/enable", { code: code.value() })).recovery_codes); }, { id: "totp-dialog" });
+  }
+
+  function disableCodes() {
+    const code = codeField();
+    dialog("Turn off authenticator codes?", [element("p", { class: "confirmation-text", text: "Your password alone will sign you in. The recovery codes stop working." }), code.wrapper], "Turn off", async () => {
+      await send("account/totp/disable", { code: code.value() }); toast("Authenticator codes turned off"); loadView();
+    }, { danger: true });
+  }
+
+  function addPasskey(security) {
+    const name = field("Name", "text", "", { required: true, maxLength: 64 });
+    const code = security.totp ? codeField() : null;
+    dialog("Add a passkey", [element("p", { class: "confirmation-text", text: "Name the device or security key. Your browser then asks you to unlock it." }), name.wrapper, code?.wrapper], "Continue", async () => {
+      const options = await send("account/passkeys/start", { code: code?.value() || "" });
+      const credential = await Passkeys.create(options);
+      await send("account/passkeys/add", { name: name.value(), credential }); toast("Passkey added"); loadView();
+    });
+  }
+
+  function securitySections(security) {
+    const attempt = (action) => async () => { try { await action(); } catch (error) { toast(error.message); } };
+    const demo = state.session.demo;
+    const usable = security.passkeys_available && Passkeys.supported();
+    const rows = security.passkeys.map((key) => element("tr", {}, [element("td", { text: key.name }), element("td", { text: key.usable ? key.host : `${key.host} (not this address)` }), element("td", { text: stamp(key.created) }), element("td", { class: "row-actions" }, [iconButton("trash-2", `Remove passkey ${key.name}`, () => confirmAction("Remove passkey?", `${key.name} will no longer sign you in.`, async () => { await send("account/passkeys/remove", { id: key.id }); toast("Passkey removed"); loadView(); }, "Remove", true))])]));
+    return [
+      section("Authenticator codes", [element("p", { text: security.totp ? `On. Your password also needs a code from your authenticator app. ${security.recovery_remaining} recovery codes left; turn codes off and on again for new ones.` : "Off. Set up an authenticator app to protect your account if the password is stolen." })],
+        security.totp ? element("button", { type: "button", class: "secondary-button", onclick: disableCodes }, [icon("shield-off"), "Turn off"]) : primary("Set up", "smartphone", attempt(enableCodes), demo)),
+      section("Passkeys", [element("p", { text: usable || demo ? "Sign in with your fingerprint, face, device PIN or a security key, without a password or code." : "Passkeys need a browser that supports them and SCALAR opened over HTTPS with a host name, or at http://localhost." }), rows.length ? table(["Name", "Address", "Added", "Actions"], rows) : null].filter(Boolean),
+        primary("Add passkey", "fingerprint", () => addPasskey(security), demo || !usable)),
+      section("Sessions", [element("p", { text: "Sign out every other browser that uses this account." })],
+        element("button", { type: "button", class: "secondary-button", disabled: demo, onclick: attempt(async () => { const result = await send("account/sessions/end-others"); toast(result.signed_out ? `Signed out ${result.signed_out} other session${result.signed_out > 1 ? "s" : ""}` : "No other sessions"); }) }, [icon("log-out"), "Sign out others"])),
+    ];
+  }
+
   async function account() {
+    const security = await api("account/security");
     const current = field("Current password", "password", "", { required: true, current: true });
     const password = field("New password", "password", "", { required: true, minLength: 16, maxLength: 256 });
     const confirmation = field("Confirm new password", "password", "", { required: true, minLength: 16, maxLength: 256 });
     const messages = element("div", { role: "alert" });
     const form = element("form", { class: "account-form" }, [current.wrapper, password.wrapper, confirmation.wrapper, messages, element("button", { type: "submit", class: "primary-button", disabled: state.session.demo }, [icon("key-round"), "Change password"])]);
     form.addEventListener("submit", async (event) => { event.preventDefault(); if (password.value() !== confirmation.value()) { messages.replaceChildren(notice("Passwords do not match", true)); return; } try { await call("account.password", { current_password: current.value(), password: password.value() }); showLogin(); toast("Password changed. Sign in again."); } catch (error) { messages.replaceChildren(errorBox(error)); } });
-    return element("div", {}, [heading("My account", `${state.session.username} / ${human(state.session.role)}`), form]);
+    return element("div", { class: "account-page" }, [heading("My account", `${state.session.username} / ${human(state.session.role)}`), ...securitySections(security), section("Password", [form])]);
   }
 
   function huntResults(result, savedRun = null) {
