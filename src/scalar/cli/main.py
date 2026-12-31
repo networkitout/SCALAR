@@ -71,7 +71,7 @@ from scalar.secrets.systemd_creds import seal_key, unseal_key
 from scalar.secrets.vault import Vault, atomic_write, generate_key
 from scalar.store.archive import RawArchive
 from scalar.store.database import Database
-from scalar.store.snapshots import FileSnapshotStore
+from scalar.store.snapshots import FileSnapshotStore, approve_config, config_review
 from scalar.transport.nitro import NitroError
 from scalar.transport.tls import fetch_peer_cert
 
@@ -1005,6 +1005,9 @@ def status(as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
                        f"lines={feed['lines']}")
             if feed.get("missing_sources"):
                 typer.echo(f"  log sources never received: {', '.join(feed['missing_sources'])}")
+            review = _review_text(cfg, name)
+            if review:
+                typer.echo(f"  configuration: {review}")
             posture = (health.get("exposure") or {}).get("posture")
             if posture:
                 attention = posture.get("needs_attention") or []
@@ -1156,6 +1159,48 @@ def config_history(device: str,
     old = config_lines(store.content(hist[show - 1].sha256))
     new = config_lines(store.content(hist[show].sha256))
     typer.echo(diff_lines(old, new, load_risk_rules()).render())
+
+
+@config_app.command("approve")
+def config_approve(
+    device: str,
+    snapshot: Annotated[str, typer.Argument(help="Id from `scalar config history` or the "
+                                                 "config-baseline-recorded finding")],
+    note: Annotated[str | None, typer.Option(help="What you checked")] = None,
+) -> None:
+    """Record that you reviewed a running config. Alerts are not muted; `status` shows it."""
+    cfg = _cfg()
+    _device(cfg, device)
+    store = FileSnapshotStore(cfg.paths.state_dir / "configs")
+    try:
+        review = approve_config(store, device, snapshot, _actor(),
+                                str(registry.scrub(note)) if note else None)
+    except (OSError, ValueError) as exc:
+        _fail(str(exc))
+    if os.geteuid() == 0:
+        _chown_service(store.root / "state" / f"_approved-{device}.json", "scalar")
+    typer.echo(f"Approved running config {review.sha256[:12]} of {device}.")
+    if review.changes_since:
+        typer.echo(f"warning: it changed {review.changes_since} time(s) since; review "
+                   f"`scalar config history {device}`", err=True)
+
+
+def _review_text(cfg: Config, device: str) -> str | None:
+    """The `status` line about a device's configuration review; None without snapshots."""
+    root = cfg.paths.state_dir / "configs"
+    try:
+        if not root.is_dir():
+            return None
+        store = FileSnapshotStore(root)
+        if store.latest(device, "running") is None:
+            return None
+        review = config_review(store, device)
+    except (OSError, ValueError, KeyError):
+        return "review state is unreadable"
+    if review is None:
+        return "never approved"
+    return (f"approved {review.at:%Y-%m-%d} by {review.by}"
+            + (f"; {review.changes_since} change(s) since" if review.changes_since else ""))
 
 
 # ---- helpers --------------------------------------------------------------------------------

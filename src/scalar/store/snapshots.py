@@ -4,6 +4,8 @@ Layout under <state_dir>/configs/:
     blobs/<sha[:2]>/<sha>.zst           raw config text, zstd-compressed, written once
     index/<device>.<kind>.jsonl         one line per observed change: {sha, at, meta}
     state/<device>.json                 poller bookkeeping (last nsconfig timestamps, ...)
+    state/_approved-<device>.json       who reviewed which running config (Review); a file of
+                                        its own, so the CLI never races the poller's state
 
 Raw text is kept (not redacted) because it is the forensic record. Every directory is
 0700 and every file 0600, owned by the service user. Redaction happens when diffs leave
@@ -53,6 +55,63 @@ class SnapshotStore(Protocol):
     def content(self, sha256: str) -> str: ...
     def get_state(self, device: str) -> dict[str, Any]: ...
     def set_state(self, device: str, state: dict[str, Any]) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Review:
+    """The latest approval of a device's running configuration."""
+
+    sha256: str
+    at: datetime
+    by: str
+    note: str | None
+    changes_since: int  # snapshots recorded after the approved configuration was last current
+
+
+def _approval_key(device: str) -> str:
+    return f"_approved-{device}"
+
+
+def _same_config(snapshot: Snapshot) -> str:
+    """Equal for snapshots that differ only in comments, when the poller recorded that."""
+    return str(snapshot.meta.get("norm") or snapshot.sha256)
+
+
+def approve_config(store: SnapshotStore, device: str, snapshot: str, actor: str,
+                   note: str | None = None, now: datetime | None = None) -> Review:
+    """Record that ``actor`` reviewed a running-config snapshot, named by at least 12
+    characters of its hash, so nobody approves a configuration they have not looked at."""
+    if not re.fullmatch(r"[0-9a-f]{12,64}", snapshot):
+        raise ValueError("give the snapshot id: at least 12 hexadecimal characters")
+    match = next((s for s in reversed(store.history(device, "running"))
+                  if s.sha256.startswith(snapshot)), None)
+    if match is None:
+        raise ValueError(f"{device} has no running-config snapshot {snapshot}")
+    state = store.get_state(_approval_key(device))
+    approvals = [*state.get("approvals", []), {
+        "sha256": match.sha256, "at": (now or datetime.now(UTC)).isoformat(), "by": actor,
+        "note": note}]
+    store.set_state(_approval_key(device), {"approvals": approvals})
+    review = config_review(store, device)
+    assert review is not None
+    return review
+
+
+def config_review(store: SnapshotStore, device: str) -> Review | None:
+    approvals = store.get_state(_approval_key(device)).get("approvals")
+    if not approvals:
+        return None
+    last = approvals[-1]
+    history = store.history(device, "running")
+    approved = next((_same_config(s) for s in history if s.sha256 == last["sha256"]),
+                    last["sha256"])
+    since = 0
+    for snapshot in reversed(history):
+        if _same_config(snapshot) == approved:
+            break
+        since += 1
+    return Review(last["sha256"], datetime.fromisoformat(last["at"]), last["by"],
+                  last.get("note"), since)
 
 
 def sha256_text(content: str) -> str:

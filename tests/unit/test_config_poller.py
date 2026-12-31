@@ -51,9 +51,62 @@ def change(fake: FakeNitro, running: str | None = None, saved: str | None = None
         fake.lastconfigsavetime = save_time
 
 
-async def test_first_tick_is_baseline_only(poller: ConfigPoller, fake: FakeNitro) -> None:
-    assert await tick(poller, fake, T0) == []
-    assert poller.store.latest("ns-gw-01", "running") is not None
+async def test_first_tick_reports_the_baseline_once_for_review(poller: ConfigPoller,
+                                                               fake: FakeNitro) -> None:
+    fake.running = fake.saved = BASE + (
+        "add system user ops 0123456789abcdef0123 -encrypted\n"
+        "add authentication ldapAction corp -serverIP 10.0.0.20 -ldapBindDnPassword hunter2\n"
+        "add audit syslogAction central 10.0.0.50 -logLevel ALL\n")
+    found = await tick(poller, fake, T0)
+    assert [f.rule_id for f in found] == ["config-baseline-recorded"]
+    baseline = found[0]
+    snapshot = poller.store.latest("ns-gw-01", "running")
+    assert snapshot is not None and baseline.evidence["snapshot"] == snapshot.sha256[:12]
+    assert baseline.severity is Severity.MEDIUM and baseline.evidence["checks"] == []
+    assert baseline.evidence["inventory_counts"] == {
+        "administrators": 1, "authentication_servers": 1, "log_destinations": 1}
+    assert "0123456789abcdef0123" not in str(baseline) and "hunter2" not in str(baseline)
+    assert f"scalar config approve ns-gw-01 {snapshot.sha256[:12]}" in (
+        baseline.evidence["remediation"])
+    assert await tick(poller, fake, T0 + timedelta(hours=7)) == []
+
+
+async def test_compromised_baseline_is_one_critical_finding(poller: ConfigPoller,
+                                                           fake: FakeNitro) -> None:
+    fake.running = fake.saved = BASE + (
+        "add system user backdoor 0123456789abcdef0123 -encrypted\n"
+        "bind system user backdoor superuser 0\n"
+        "set audit syslogParams -logLevel NONE\n")
+    found = await tick(poller, fake, T0)
+    assert [f.rule_id for f in found] == ["config-baseline-recorded"]
+    assert found[0].severity is Severity.CRITICAL
+    checks = [check["id"] for check in found[0].evidence["checks"]]
+    assert set(checks) == {"management-superuser-grant", "audit-logging-disabled",
+                           "suspicious-management-user"}
+    assert checks[-1] == "suspicious-management-user"  # most severe first
+
+
+async def test_baseline_with_ns_conf_edited_on_disk_is_tamper(poller: ConfigPoller,
+                                                              fake: FakeNitro,
+                                                              monkeypatch: pytest.MonkeyPatch
+                                                              ) -> None:
+    fake.saved = BASE + "add system user persist 0123456789abcdef0123 -encrypted\n"
+    monkeypatch.setattr(FakeNitro, "config_changed", False)  # "nothing unsaved"
+    found = {f.rule_id: f for f in await tick(poller, fake, T0)}
+    assert set(found) == {"config-baseline-recorded", "config-saved-tamper", "config-drift"}
+    assert found["config-saved-tamper"].evidence["save_time_moved"] is None
+
+
+async def test_baseline_recorded_by_an_older_version_is_assessed_once(poller: ConfigPoller,
+                                                                     fake: FakeNitro) -> None:
+    await tick(poller, fake, T0)
+    state = poller.store.get_state("ns-gw-01")
+    del state["baseline_assessed"]
+    poller.store.set_state("ns-gw-01", state)
+    found = await tick(poller, fake, T0 + timedelta(minutes=1))  # no full refresh due
+    assert [f.rule_id for f in found] == ["config-baseline-recorded"]
+    assert await tick(poller, fake, T0 + timedelta(minutes=2)) == []
+    assert len(poller.store.history("ns-gw-01", "running")) == 1
 
 
 async def test_unchanged_probe_skips_full_fetch(poller: ConfigPoller, fake: FakeNitro) -> None:
@@ -248,7 +301,7 @@ async def test_audit_status_is_not_consulted_without_a_change(tmp_path: Path,
     p = audited(tmp_path, audit)
     change(fake, running=BASE + "add lb vserver web2 HTTP 10.0.1.11 80\n")
     found = await tick(p, fake, T0)  # baseline, with unsaved changes
-    assert [f.rule_id for f in found] == ["config-drift"]
+    assert [f.rule_id for f in found] == ["config-baseline-recorded", "config-drift"]
     change(fake, running=fake.running.replace("10:00:00", "10:09:00"), change_time="t2")
     assert await tick(p, fake, T0 + timedelta(minutes=1)) == []  # comment-only
     assert await tick(p, fake, T0 + timedelta(hours=7)) == []  # full refresh, no change

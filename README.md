@@ -725,6 +725,7 @@ sudo -u scalar scalar config history ns-gw-01
 sudo -u scalar scalar config history ns-gw-01 --show 3
 sudo -u scalar scalar search CMD_EXECUTED ns-gw-01 --days 7
 sudo -u scalar scalar archive verify ns-gw-01
+sudo -u scalar scalar config approve ns-gw-01 <snapshot>   # record that you reviewed it
 sudo scalar config show ns-gw-01 --drift   # live unsaved changes
 sudo scalar cred list                      # names, usernames, age, users; never passwords
 sudo scalar cred rotate sc_nitro           # store the new password and test it everywhere

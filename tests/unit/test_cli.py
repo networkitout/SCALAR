@@ -301,6 +301,44 @@ def test_status_text_shows_missing_log_sources_and_exposure(cfg_path: Path,
     assert "exposure: unknown" in result.output and "CVE-2025-5777" in result.output
 
 
+def test_config_approve_needs_the_reviewed_snapshot_and_shows_in_status(
+        cfg_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scalar.store.snapshots import FileSnapshotStore
+
+    document = yaml.safe_load(cfg_path.read_text())
+    document["paths"]["state_dir"] = str(cfg_path.parent)
+    cfg_path.write_text(yaml.safe_dump(document))
+    database = Database(create_engine(f"sqlite:///{cfg_path.parent / 'index.db'}"))
+    database.initialize()
+    monkeypatch.setattr(cli, "_database", lambda cfg: database)
+    monkeypatch.setattr(cli, "_actor", lambda: "alice@host")
+    monkeypatch.setattr(cli, "_chown_service", lambda path, user: None)
+    (cfg_path.parent / "status.json").write_text(json.dumps({
+        "state": "healthy", "updated_at": datetime.now(UTC).isoformat(), "warnings": [],
+        "devices": {"ns-gw-01": {"nitro": {"last_ok": None, "failures": 0},
+                                 "syslog": {"last_received": None, "lines": 0}}}}))
+    base = ["--config", str(cfg_path)]
+    approve = [*base, "config", "approve", "ns-gw-01"]
+    assert "configuration:" not in runner.invoke(cli.app, [*base, "status"]).output
+
+    store = FileSnapshotStore(cfg_path.parent / "configs")
+    first, _ = store.put("ns-gw-01", "running", "one", {"norm": "n1"})
+    assert "configuration: never approved" in runner.invoke(cli.app, [*base, "status"]).output
+    assert runner.invoke(cli.app, [*approve, "abc"]).exit_code == 1  # too short to be a review
+    assert runner.invoke(cli.app, [*approve, "0" * 12]).exit_code == 1
+    result = runner.invoke(cli.app, [*approve, first.sha256[:12], "--note", "CHG-1"])
+    assert result.exit_code == 0 and "warning" not in result.output, result.output
+    status = runner.invoke(cli.app, [*base, "status"]).output
+    assert "by alice@host" in status and "since" not in status
+
+    store.put("ns-gw-01", "running", "two", {"norm": "n2"})
+    assert "1 change(s) since" in runner.invoke(cli.app, [*base, "status"]).output
+    result = runner.invoke(cli.app, [*approve, first.sha256[:12]])
+    assert result.exit_code == 0 and "changed 1 time(s) since" in result.output
+    store.put("ns-gw-01", "running", "# new comment\none", {"norm": "n1"})  # reverted
+    assert "since" not in runner.invoke(cli.app, [*base, "status"]).output
+
+
 def test_archive_cli_search_and_verify(cfg_path: Path) -> None:
     from scalar.store.archive import RawArchive
 

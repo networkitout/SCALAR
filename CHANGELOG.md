@@ -12,6 +12,18 @@ comments in `cve_builds.yaml`.
 **Dependencies.** `requirements.lock` is regenerated to match the minimum versions in
 `pyproject.toml` (psycopg 3.3.10 or later).
 
+**Configuration baseline.** The first poll of a device used to accept its configuration
+silently, even if it was already compromised. It now raises one `config-baseline-recorded`
+finding with the forensic checks' results and an inventory to review. **After upgrading, expect
+one such finding per device already monitored.**
+
+- `scalar config approve <device> <snapshot>` records who reviewed a running configuration.
+  `scalar status` shows the approval and how many changes followed it.
+- An `ns.conf` edited on disk before SCALAR's first poll is reported as `config-saved-tamper`
+  when the appliance claims to have no unsaved changes.
+- Fix: the forensic checks no longer call a command policy unrestricted when it only allows
+  `show` and `stat` commands, as SCALAR's own `scalar_ro` policy does.
+
 **Documentation.** The README now starts with installation: a table to choose between the
 native, Docker and Docker Desktop installs, a shared "What goes in config.yaml" guide, and
 numbered steps for each method. Fixes where the docs and files disagreed:
