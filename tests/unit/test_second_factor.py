@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 
 from scalar.administration import ACCOUNT_ACTIONS, Administration
 from scalar.cli import main as cli
-from scalar.config import Config
+from scalar.config import Config, load_config
 from scalar.control import ControlError, ControlRequest
 from scalar.runtime import Runtime
 from scalar.secrets.vault import Vault, generate_key
@@ -482,6 +482,18 @@ def test_required_passkey_cannot_be_replaced_with_the_password(strict, device) -
     assert limits(browser) is None
     browser.post("account/passkeys/remove", id=key)
     assert limits(browser) == "setup"
+
+
+@pytest.mark.parametrize("written,expected", [
+    ("off", "off"), ("'off'", "off"), ("admins", "admins"), ("everyone", "everyone")])
+def test_requirement_as_written_in_the_config_file(tmp_path: Path, written: str,
+                                                   expected: str) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(f"web:\n  require_second_factor: {written}\n")
+    assert load_config(path).web.require_second_factor == expected
+    path.write_text("web:\n  require_second_factor: on\n")
+    with pytest.raises(ValueError, match="require_second_factor"):
+        load_config(path)
 
 
 def test_second_factor_can_be_required_of_everyone(tmp_path: Path) -> None:

@@ -226,6 +226,11 @@ class Web(_Strict):
     # references and notification destinations. The web cannot change this flag itself.
     allow_sensitive_settings: bool = False
 
+    @field_validator("require_second_factor", mode="before")
+    @classmethod
+    def _unquoted_off(cls, value: object) -> object:
+        return "off" if value is False else value  # YAML reads a bare off as a boolean
+
     @property
     def require_https(self) -> bool:
         return bool(self.public_url and urlsplit(self.public_url).scheme == "https")

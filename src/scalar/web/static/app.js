@@ -594,6 +594,11 @@ async function loadView() {
   $("#refresh").disabled = true;
   $("#content").setAttribute("aria-busy", "true");
   try {
+    if (restricted) {
+      const session = await api("session");
+      if (request !== state.request) return;
+      if (!session.restriction) { showApp(session); return; }
+    }
     state.overview = restricted ? null : await api("overview");
     if (request !== state.request) return;
     updateChrome();
@@ -611,6 +616,12 @@ async function loadView() {
     icons();
   } catch (error) {
     if (request !== state.request || !state.session) return;
+    if (error.status === 403 && !restricted) {
+      // The second factor may have been turned off in another tab.
+      const session = await api("session").catch(() => null);
+      if (request !== state.request || !state.session) return;
+      if (session?.restriction) { showApp(session); return; }
+    }
     $("#content").replaceChildren(heading(titles[state.view]), notice(error.message, true), element("button", { class: "secondary-button", onclick: loadView }, [icon("refresh-cw"), "Retry"]));
     icons();
   } finally {
