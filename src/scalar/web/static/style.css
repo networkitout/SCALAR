@@ -362,6 +362,7 @@ input:disabled, select:disabled, textarea:disabled { background: var(--bg-tableh
 .form-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 14px; }
 .confirmation-text { color: var(--text-secondary); line-height: 1.6; }
 .account-form { max-width: 400px; }
+.restricted .sidebar nav, .restricted .nav-section, .restricted .local-workspace, .restricted #service-state, .restricted .topbar-divider, .restricted #last-updated { display: none; }
 .account-page .section { max-width: 760px; }
 .account-page .section > p { color: var(--text-secondary); font-size: 13px; margin-bottom: 12px; }
 .admin-form > .confirmation-text + * { margin-top: 12px; }

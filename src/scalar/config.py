@@ -221,6 +221,7 @@ class Web(_Strict):
     allow_http: bool = False
     allowed_hosts: list[str] = ["localhost", "127.0.0.1"]
     session_hours: Annotated[int, Field(ge=1, le=24)] = 8
+    require_second_factor: Literal["off", "admins", "everyone"] = "off"
     # Host-managed: lets the dashboard change appliance addresses, TLS trust, credential
     # references and notification destinations. The web cannot change this flag itself.
     allow_sensitive_settings: bool = False

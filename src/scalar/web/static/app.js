@@ -584,7 +584,8 @@ async function loadView() {
   const searchFocused = document.activeElement?.matches('input[type="search"]');
   const searchPosition = searchFocused ? document.activeElement.selectionStart : null;
   const request = ++state.request;
-  const candidate = location.hash.slice(1) || "overview";
+  const restricted = !!state.session.restriction;
+  const candidate = restricted ? "account" : location.hash.slice(1) || "overview";
   if (state.view !== candidate) { state.offset = 0; state.snapshot = null; }
   state.view = titles[candidate] ? candidate : "overview";
   $("#breadcrumb-title").textContent = titles[state.view];
@@ -593,7 +594,7 @@ async function loadView() {
   $("#refresh").disabled = true;
   $("#content").setAttribute("aria-busy", "true");
   try {
-    state.overview = await api("overview");
+    state.overview = restricted ? null : await api("overview");
     if (request !== state.request) return;
     updateChrome();
     const renders = { overview: renderOverview, findings: renderRecords, detection: AdminUI.detection, health: renderHealth, exposure: renderRecords, events: renderRecords, devices: renderDevices, configurations: renderConfigurations, trace: renderTrace, delivery: renderDelivery, settings: AdminUI.isAdmin() ? AdminUI.settings : renderSettings, users: AdminUI.users, credentials: AdminUI.credentials, operations: AdminUI.operations, account: AdminUI.account };
@@ -659,7 +660,7 @@ async function loginStatus() {
 }
 
 function showLogin() { loginStatus().catch(() => {}); askCode(null); state.session = null; state.overview = null; state.records = []; state.request += 1; AdminUI.reset(); $("#content").replaceChildren(); $("#detail-body").replaceChildren(); $("#application").hidden = true; $("#auth-view").hidden = false; $("#boot").hidden = true; $("#detail-dialog").close(); $("#confirm-dialog").close(); $("#password").value = ""; document.title = "Sign in | scalar"; icons(); }
-function showApp(session) { state.session = session; state.adminDirty = false; $("#session-name").textContent = session.username; $("#application").hidden = false; $("#auth-view").hidden = true; $("#boot").hidden = true; $("#demo-banner").hidden = !session.demo; $("#logout").hidden = !!session.demo; document.querySelectorAll("[data-roles]").forEach(link => { link.hidden = !link.dataset.roles.split(",").includes(session.role); }); closeMenu(); loadView(); }
+function showApp(session) { state.session = session; $("#application").classList.toggle("restricted", !!session.restriction); state.adminDirty = false; $("#session-name").textContent = session.username; $("#application").hidden = false; $("#auth-view").hidden = true; $("#boot").hidden = true; $("#demo-banner").hidden = !session.demo; $("#logout").hidden = !!session.demo; document.querySelectorAll("[data-roles]").forEach(link => { link.hidden = !link.dataset.roles.split(",").includes(session.role); }); closeMenu(); loadView(); }
 function closeMenu() { $("#sidebar").classList.remove("open"); $("#scrim").hidden = true; }
 
 $("#login-form").addEventListener("submit", async (event) => {

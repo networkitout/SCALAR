@@ -379,7 +379,7 @@ class AuthStore:
             return max(key.sign_count, self._sign_counts.get(key.id, 0))
 
     def second_factor_added(self, token: str, session: Session) -> None:
-        """Keep the session that turned codes on; session() ends the account's others."""
+        """Mark the session that set up a factor as having proved it."""
         with self._lock:
             self._sessions[self._key(token)] = replace(session, second_factor=True)
 

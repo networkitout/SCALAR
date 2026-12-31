@@ -443,13 +443,16 @@ const AdminUI = (() => {
     return code;
   };
 
+  // A change of second factors can lift or bring back the limits of web.require_second_factor.
+  const refreshSession = async () => { try { showApp(await api("session")); } catch (error) { if (state.session) toast(error.message); } };
+
   function showRecoveryCodes(codes) {
     const text = codes.join("\n");
     const link = element("a", { class: "secondary-button", download: "scalar-recovery-codes.txt", href: `data:text/plain;charset=utf-8,${encodeURIComponent(`${text}\n`)}` }, [icon("download"), "Download"]);
     dialog("Save your recovery codes", [
       element("p", { class: "confirmation-text", text: "Each code signs you in once if you lose your authenticator. They are not shown again." }),
       element("ul", { class: "recovery-codes mono" }, codes.map((code) => element("li", { text: code }))), link,
-    ], "I saved these codes", async () => {}, { acknowledge: true, onClose: loadView });
+    ], "I saved these codes", async () => {}, { acknowledge: true, onClose: refreshSession });
   }
 
   async function enableCodes() {
@@ -465,7 +468,7 @@ const AdminUI = (() => {
   function disableCodes() {
     const code = codeField();
     dialog("Turn off authenticator codes?", [element("p", { class: "confirmation-text", text: "Your password alone will sign you in. The recovery codes stop working." }), code.wrapper], "Turn off", async () => {
-      await send("account/totp/disable", { code: code.value() }); toast("Authenticator codes turned off"); loadView();
+      await send("account/totp/disable", { code: code.value() }); toast("Authenticator codes turned off"); await refreshSession();
     }, { danger: true });
   }
 
@@ -475,15 +478,16 @@ const AdminUI = (() => {
     dialog("Add a passkey", [element("p", { class: "confirmation-text", text: "Name the device or security key. Your browser then asks you to unlock it." }), name.wrapper, code?.wrapper], "Continue", async () => {
       const options = await send("account/passkeys/start", { code: code?.value() || "" });
       const credential = await Passkeys.create(options);
-      await send("account/passkeys/add", { name: name.value(), credential }); toast("Passkey added"); loadView();
+      await send("account/passkeys/add", { name: name.value(), credential }); toast("Passkey added"); await refreshSession();
     });
   }
 
   function securitySections(security) {
     const attempt = (action) => async () => { try { await action(); } catch (error) { toast(error.message); } };
-    const demo = state.session.demo;
+    const locked = state.session.restriction === "passkey";
+    const demo = state.session.demo || locked;
     const usable = security.passkeys_available && Passkeys.supported();
-    const rows = security.passkeys.map((key) => element("tr", {}, [element("td", { text: key.name }), element("td", { text: key.usable ? key.host : `${key.host} (not this address)` }), element("td", { text: stamp(key.created) }), element("td", { class: "row-actions" }, [iconButton("trash-2", `Remove passkey ${key.name}`, () => confirmAction("Remove passkey?", `${key.name} will no longer sign you in.`, async () => { await send("account/passkeys/remove", { id: key.id }); toast("Passkey removed"); loadView(); }, "Remove", true))])]));
+    const rows = security.passkeys.map((key) => element("tr", {}, [element("td", { text: key.name }), element("td", { text: key.usable ? key.host : `${key.host} (not this address)` }), element("td", { text: stamp(key.created) }), element("td", { class: "row-actions" }, [iconButton("trash-2", `Remove passkey ${key.name}`, () => confirmAction("Remove passkey?", `${key.name} will no longer sign you in.`, async () => { await send("account/passkeys/remove", { id: key.id }); toast("Passkey removed"); await refreshSession(); }, "Remove", true), demo)])]));
     return [
       section("Authenticator codes", [element("p", { text: security.totp ? `On. Your password also needs a code from your authenticator app. ${security.recovery_remaining} recovery codes left; turn codes off and on again for new ones.` : "Off. Set up an authenticator app to protect your account if the password is stolen." })],
         security.totp ? element("button", { type: "button", class: "secondary-button", onclick: disableCodes }, [icon("shield-off"), "Turn off"]) : primary("Set up", "smartphone", attempt(enableCodes), demo)),
@@ -494,6 +498,12 @@ const AdminUI = (() => {
     ];
   }
 
+  function restrictionNotice(security) {
+    if (state.session.restriction === "setup") return notice("Two-factor sign-in is required. Set up authenticator codes or add a passkey to continue.");
+    if (state.session.restriction !== "passkey") return null;
+    return notice(security.passkeys.some((key) => key.usable) ? "Two-factor sign-in is required. Sign out, then sign in with your passkey." : "Two-factor sign-in is required, and your passkeys do not work at this address. Use the address they were added on, or ask an administrator to reset your two-factor sign-in.");
+  }
+
   async function account() {
     const security = await api("account/security");
     const current = field("Current password", "password", "", { required: true, current: true });
@@ -502,7 +512,7 @@ const AdminUI = (() => {
     const messages = element("div", { role: "alert" });
     const form = element("form", { class: "account-form" }, [current.wrapper, password.wrapper, confirmation.wrapper, messages, element("button", { type: "submit", class: "primary-button", disabled: state.session.demo }, [icon("key-round"), "Change password"])]);
     form.addEventListener("submit", async (event) => { event.preventDefault(); if (password.value() !== confirmation.value()) { messages.replaceChildren(notice("Passwords do not match", true)); return; } try { await call("account.password", { current_password: current.value(), password: password.value() }); showLogin(); toast("Password changed. Sign in again."); } catch (error) { messages.replaceChildren(errorBox(error)); } });
-    return element("div", { class: "account-page" }, [heading("My account", `${state.session.username} / ${human(state.session.role)}`), ...securitySections(security), section("Password", [form])]);
+    return element("div", { class: "account-page" }, [heading("My account", `${state.session.username} / ${human(state.session.role)}`), restrictionNotice(security), ...securitySections(security), section("Password", [form])]);
   }
 
   function huntResults(result, savedRun = null) {

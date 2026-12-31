@@ -35,8 +35,9 @@
    CSRF and origin checks remain active. Local administrator,
    operator, and viewer roles are enforced by both the web API and daemon control socket.
    Mutations require recent authentication and produce administration audit records.
-   Users can turn on authenticator codes and passkeys, but nothing forces them to, and SSO is
-   not built in. Codes are checked, used up and stored by the daemon; passkey signatures and
+   Users can turn on authenticator codes and passkeys; `web.require_second_factor` makes one
+   mandatory (off by default, enforced by the web process). The first sign-in after that sets it
+   up, so somebody who already has a stolen password can get there first. SSO is not built in. Codes are checked, used up and stored by the daemon; passkey signatures and
    passwords are checked by the web process. The daemon believes the user name the web process
    sends, so two-factor sign-in protects against stolen passwords, not against a compromised
    web process. Settings saved from the browser cannot change appliance
