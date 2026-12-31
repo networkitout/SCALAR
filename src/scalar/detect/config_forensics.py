@@ -223,8 +223,9 @@ def _is_externally_routable(address: ipaddress.IPv4Address | ipaddress.IPv6Addre
 
 
 def _is_read_only_spec(spec: str, depth: int = 0) -> bool:
-    """Whether every alternative of a cmdPolicy regex starts with ``^show`` or ``^stat``, so its
-    wildcards cannot reach a changing command. Anything this cannot follow (character classes,
+    """Whether every alternative of a cmdPolicy regex starts with ``^show``, ``^stat`` or
+    ``^man`` (as in the appliance's own read-only policy), so its wildcards cannot reach a
+    changing command. Anything this cannot follow (character classes,
     escaped metacharacters, deep nesting) counts as not read-only. The regex is never executed:
     it comes from the appliance and could be built to hang the monitor."""
     if depth > 10 or re.search(r"\[|\\[|()\[\]]", spec):
@@ -249,7 +250,7 @@ def _is_read_only_spec(spec: str, depth: int = 0) -> bool:
                    for branch in (*branches, spec[start:]))
     if spec.startswith("(") and first_close == len(spec) - 1:
         return _is_read_only_spec(spec[1:-1].removeprefix("?:"), depth + 1)
-    return re.match(r"\^(?:show|stat)(?:\\{1,2}[sb]| )", spec, re.IGNORECASE) is not None
+    return re.match(r"\^(?:show|stat|man)(?:\\{1,2}[sb]|[ .])", spec, re.IGNORECASE) is not None
 
 
 def _inspect_command(command: Command, device: str | None) -> list[ForensicCheck]:

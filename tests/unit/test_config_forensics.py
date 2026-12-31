@@ -126,6 +126,9 @@ set ssl parameter -ssl3 DISABLED -tls1 DISABLED -tls11 DISABLED -tls12 ENABLED
     (RO_POLICY_REGEX, False),
     (RO_POLICY_REGEX.replace("\\", "\\\\"), False),  # backslashes doubled in ns.conf
     (r"^show\s.*", False),
+    (r"(^man.*)|(^show\s+(?!system)(?!configstatus)(?!ns ns\.conf).*)|(^stat.*)", False),
+    (r"^show?.*", True),
+    (r"^sh.*", True),
     (".*", True),
     (r"(^show\s+.*)|(.*)", True),
     (r"(^show\s+.*|.*)", True),

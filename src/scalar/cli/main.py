@@ -999,6 +999,10 @@ def status(as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
         typer.echo(f"Service: {doc['state']}")
         for warning in doc.get("warnings", []):
             typer.echo(f"Warning: {warning}")
+        pending = doc["database"].get("pending_notifications")
+        if pending:
+            typer.echo(f"Warning: {pending} notification(s) not delivered yet; not healthy until "
+                       "every sink has accepted them")
         for name, health in doc.get("devices", {}).items():
             nitro = health["nitro"]
             feed = health["syslog"]
