@@ -44,6 +44,16 @@ jobs:
       - name: Install script syntax
         run: bash -n deploy/install.sh
 
+  install:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install, verify and upgrade in place
+        run: |
+          sudo bash deploy/install.sh
+          sudo bash deploy/install.sh
+          sudo bash deploy/install.sh --verify-only
+
   secrets:
     runs-on: ubuntu-24.04
     steps:
