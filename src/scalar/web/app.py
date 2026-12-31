@@ -3,7 +3,6 @@
 import asyncio
 import contextlib
 import hmac
-import secrets
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -58,7 +57,7 @@ class LoginCodeBody(BaseModel):
 
 
 class PasskeyLoginBody(BaseModel):
-    token: str = Field(min_length=1, max_length=128)
+    token: str = Field(min_length=1, max_length=512)
     credential: dict[str, Any]
 
 
@@ -309,9 +308,7 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
     @app.post("/api/login/passkey/start")
     async def passkey_login_start(request: Request) -> dict[str, Any]:
         options, challenge = passkeys.sign_in_options(require_site(request))
-        token = secrets.token_urlsafe(32)
-        auth.hold("passkey-login", token, challenge)
-        return {"token": token, "options": options}
+        return {"token": auth.seal_challenge(challenge), "options": options}
 
     @app.post("/api/login/passkey")
     async def passkey_login(body: PasskeyLoginBody, request: Request,
@@ -319,7 +316,7 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
         where = require_site(request)
         remote = request.client.host if request.client else "local"
         auth.admit(remote)
-        challenge = auth.held("passkey-login", body.token, remove=True)
+        challenge = auth.open_challenge(body.token)
         if challenge is None:
             raise HTTPException(401, "Sign-in expired; try again")
         found = auth.passkey(str(body.credential.get("id", "")))
@@ -332,7 +329,9 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
         except AuthenticationError as exc:
             record_sign_in(username, "passkey", failed=True)
             raise HTTPException(401, str(exc).capitalize()) from None
-        token, current = auth.grant(username, user, remote)
+        if not auth.spend_challenge(body.token):
+            raise HTTPException(401, "Sign-in expired; try again")
+        token, current = auth.grant(username, user, remote, second_factor=True)
         record_sign_in(username, "passkey")
         return start_session(request, response, token, current)
 
@@ -391,6 +390,7 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
         result = await administration.call(current.username, "account.totp.enable",
                                            {"secret": secret, "code": body.code})
         auth.held("totp", token, remove=True)
+        auth.second_factor_added(token, current)
         return {**result, "signed_out": auth.logout_others(token)}
 
     @app.post("/api/account/totp/disable")

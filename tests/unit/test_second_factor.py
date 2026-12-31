@@ -227,6 +227,23 @@ def test_turning_codes_on_ends_other_sessions_and_off_needs_a_code(stack, browse
     assert json.loads(stack.users.read_text())["version"] == 2
 
 
+def test_turning_codes_on_ends_a_password_sign_in_under_way(stack, browser) -> None:  # type: ignore[no-untyped-def]
+    before = stack.auth.check_password("admin", PASSWORD, "203.0.113.5")
+    browser.password()
+    browser.turn_on_codes()
+    token, _session = stack.auth.grant("admin", before, "203.0.113.5")
+    assert stack.auth.session(token) is None
+    assert browser.signed_in()
+
+
+def test_verifying_the_password_does_not_revive_an_ended_session(stack, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    token, _session = stack.auth.login("admin", PASSWORD, "local")
+    monkeypatch.setattr(stack.auth, "check_password", lambda *_: stack.auth.logout(token))
+    with pytest.raises(AuthenticationError):
+        stack.auth.reauthenticate(token, PASSWORD, "local")
+    assert stack.auth.session(token) is None
+
+
 def test_other_sessions_can_be_ended(stack, browser) -> None:  # type: ignore[no-untyped-def]
     with TestClient(stack.app, base_url=ORIGIN) as client, \
             TestClient(stack.app, base_url=ORIGIN) as third:
@@ -284,6 +301,29 @@ def test_passkey_sign_in_refuses_replay_copies_and_missing_verification(
     device.count, device.flags = 10, USER_PRESENT
     assert browser.use_passkey(device).status_code == 401
     assert ("admin", "account.signin.failed", "rejected", "passkey") in stack.audit()
+
+
+def test_anonymous_challenges_do_not_displace_a_sign_in(stack, browser, device) -> None:  # type: ignore[no-untyped-def]
+    browser.password()
+    browser.add_passkey(device)
+    browser.post("logout")
+    start = browser.post("login/passkey/start").json()
+    for _ in range(5000):
+        stack.auth.seal_challenge(b"x" * 64)
+    # Passkeys synced between devices always report a counter of zero.
+    device.count = -1
+    credential = device.get(start["options"])
+    signed = {"token": start["token"], "credential": credential}
+    assert browser.post("login/passkey", **signed).status_code == 200
+    assert browser.post("login/passkey", **signed).status_code == 401
+    body, _, mac = start["token"].rpartition(".")
+    for forged in (f"{body}0.{mac}", f"{body}.{mac[:-1]}", "", "x", "..", "\u00e9.1.2"):
+        assert stack.auth.open_challenge(forged) is None
+
+
+def test_expired_challenge_is_refused(stack) -> None:  # type: ignore[no-untyped-def]
+    assert stack.auth.open_challenge(stack.auth.seal_challenge(b"x")) == b"x"
+    assert stack.auth.open_challenge(stack.auth.seal_challenge(b"x", -1)) is None
 
 
 def test_passkey_from_another_origin_or_user_state_is_refused(stack, browser, device) -> None:  # type: ignore[no-untyped-def]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 import secrets
@@ -194,6 +195,7 @@ class Session:
     version: str
     role: Role = "admin"
     authenticated_at: float = field(default_factory=time.monotonic)
+    second_factor: bool = False  # signed in with a code or a passkey
 
 
 @dataclass
@@ -216,6 +218,8 @@ class AuthStore:
         self._codes: OrderedDict[str, list[float]] = OrderedDict()
         self._held: dict[str, OrderedDict[str, tuple[float, Any]]] = {}
         self._sign_counts: dict[str, int] = {}
+        self._challenge_key = secrets.token_bytes(32)
+        self._spent: dict[str, float] = {}
         self._lock = threading.Lock()
         self._cache: tuple[tuple[int, int, int], dict[str, User]] | None = None
         self._verifications = threading.BoundedSemaphore(2)
@@ -288,7 +292,8 @@ class AuthStore:
         self.hold("login", token, PendingLogin(username, user.version))
         return token, None
 
-    def grant(self, username: str, user: User, remote: str) -> tuple[str, Session]:
+    def grant(self, username: str, user: User, remote: str, *,
+              second_factor: bool = False) -> tuple[str, Session]:
         token = secrets.token_urlsafe(32)
         session = Session(
             username,
@@ -296,6 +301,7 @@ class AuthStore:
             time.monotonic() + self.session_seconds,
             user.version,
             user.role,
+            second_factor=second_factor,
         )
         with self._lock:
             self._attempts.pop(remote, None)
@@ -335,7 +341,7 @@ class AuthStore:
         user = self._accounts().get(pending.username) if pending else None
         if user is None or not user.enabled or user.version != pending.version:
             raise LoginExpired("sign-in expired; enter your password again")
-        return self.grant(pending.username, user, remote)
+        return self.grant(pending.username, user, remote, second_factor=True)
 
     def hold(self, kind: str, owner: str, value: Any, seconds: int = 300) -> None:
         """Keep a short-lived value (a challenge, an unconfirmed secret) for a token."""
@@ -372,6 +378,37 @@ class AuthStore:
                 self._sign_counts[key.id] = new
             return max(key.sign_count, self._sign_counts.get(key.id, 0))
 
+    def second_factor_added(self, token: str, session: Session) -> None:
+        """Keep the session that turned codes on; session() ends the account's others."""
+        with self._lock:
+            self._sessions[self._key(token)] = replace(session, second_factor=True)
+
+    def _challenge_mac(self, body: str) -> str:
+        return hmac.new(self._challenge_key, body.encode(), hashlib.sha256).hexdigest()
+
+    def seal_challenge(self, challenge: bytes, seconds: int = 300) -> str:
+        """Hand a sign-in challenge to the browser instead of storing it: anybody can ask for
+        one, and a store would let them push out the challenges of others."""
+        body = f"{challenge.hex()}.{int(time.monotonic()) + seconds}"
+        return f"{body}.{self._challenge_mac(body)}"
+
+    def open_challenge(self, token: str) -> bytes | None:
+        body, _, mac = token.rpartition(".")
+        if not hmac.compare_digest(mac.encode(), self._challenge_mac(body).encode()):
+            return None
+        challenge, _, expires = body.partition(".")
+        return bytes.fromhex(challenge) if int(expires) > time.monotonic() else None
+
+    def spend_challenge(self, token: str) -> bool:
+        """True the first time. Only verified sign-ins get here, so the list stays short."""
+        with self._lock:
+            now, key = time.monotonic(), self._key(token)
+            self._spent = {item: end for item, end in self._spent.items() if end > now}
+            if key in self._spent:
+                return False
+            self._spent[key] = now + 300
+            return True
+
     def logout_others(self, token: str) -> int:
         with self._lock:
             keep = self._key(token)
@@ -394,6 +431,8 @@ class AuthStore:
             or user is None
             or not user.enabled
             or session.version != user.version
+            # Also ends a password sign-in that was under way when codes were turned on.
+            or (user.totp is not None and not session.second_factor)
         ):
             self.logout(token)
             return None
@@ -412,5 +451,7 @@ class AuthStore:
         with self._lock:
             self._attempts.pop(remote, None)
             self._failures.pop(current.username.casefold(), None)
+            if self._key(token) not in self._sessions:  # signed out in the meantime
+                raise AuthenticationError("session expired")
             self._sessions[self._key(token)] = refreshed
         return refreshed
