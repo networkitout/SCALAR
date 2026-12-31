@@ -186,7 +186,26 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
             raise HTTPException(403, "Session verification failed")
         return current
 
+    def restriction(current: Session) -> Literal["setup", "passkey"] | None:
+        """What keeps a session on the account page under web.require_second_factor: no second
+        factor yet, or a password sign-in although the account has a passkey."""
+        policy = cfg.web.require_second_factor
+        if demo or policy == "off" or (policy == "admins" and current.role != "admin"):
+            return None
+        user = own_account(current)
+        if user.totp is None and not user.passkeys:
+            return "setup"
+        return None if current.second_factor else "passkey"
+
+    def cleared(current: Annotated[Session, Depends(session)]) -> Session:
+        if restriction(current):
+            raise HTTPException(403, "Two-factor sign-in is required; see My account")
+        return current
+
     def fresh(current: Annotated[Session, Depends(mutation)]) -> Session:
+        # Otherwise a stolen password would be enough to add a factor next to the passkey.
+        if restriction(current) == "passkey":
+            raise HTTPException(403, "Sign in with your passkey to change this")
         if time.monotonic() - current.authenticated_at > 600:
             raise HTTPException(428, "Reauthentication required")
         return current
@@ -343,6 +362,7 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
             "demo": demo,
             "version": __version__,
             "role": current.role,
+            "restriction": restriction(current),
         }
 
     @app.post("/api/reauth")
@@ -423,7 +443,9 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
             key = passkeys.register(where, body.credential, challenge, body.name)
         except AuthenticationError as exc:
             raise HTTPException(400, str(exc).capitalize()) from None
-        return await administration.call(current.username, "account.passkey.add", asdict(key))
+        result = await administration.call(current.username, "account.passkey.add", asdict(key))
+        auth.second_factor_added(request.cookies[COOKIE], current)
+        return result
 
     @app.post("/api/account/passkeys/remove")
     async def passkey_remove(body: PasskeyIdentity,
@@ -451,6 +473,8 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
                    (body.action in ADMIN_ACTIONS and current.role == "admin"))
         if not allowed:
             raise HTTPException(403, "This operation is not permitted for your role")
+        if body.action not in SELF_ACTIONS:
+            cleared(current)
         if (body.action not in READ_ACTIONS and body.action not in SELF_ACTIONS
                 and time.monotonic() - current.authenticated_at > 600):
             raise HTTPException(428, "Reauthentication required")
@@ -467,7 +491,7 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
         response.delete_cookie(COOKIE, path="/")
         return {"ok": True}
 
-    protected = [Depends(session)]
+    protected = [Depends(cleared)]
 
     @app.get("/api/overview", dependencies=protected)
     def overview() -> dict[str, Any]:
@@ -478,7 +502,7 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
         return {"items": data.devices()}
 
     @app.get("/api/health")
-    def health(current: Annotated[Session, Depends(session)]) -> dict[str, Any]:
+    def health(current: Annotated[Session, Depends(cleared)]) -> dict[str, Any]:
         access: Literal["admin", "operator", "none"] = (
             "admin" if current.role == "admin" else "operator" if current.role == "operator"
             else "none"
@@ -563,6 +587,7 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
 
     @app.post("/api/delivery/test")
     def test_delivery(current: Annotated[Session, Depends(mutation)]) -> dict[str, Any]:
+        cleared(current)
         if current.role == "viewer":
             raise HTTPException(403, "Viewer accounts cannot send notifications")
         targets = [name for name in ("smtp", "siem", "webhook") if getattr(cfg.notify, name)]

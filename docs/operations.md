@@ -63,8 +63,18 @@ attempts are throttled per source address and per username.
 
 ### Two-factor sign-in
 
-Every user sets this up under **My account**; SCALAR does not force it. **Users** shows who has
-it.
+Every user sets this up under **My account**; **Users** shows who has it. It is optional unless
+you require it, which is recommended for administrators:
+
+```yaml
+web:
+  require_second_factor: admins   # off (default), admins or everyone
+```
+
+It is also under **Settings > Web access**. The change signs everybody out. Until such a user has
+set up a second factor they only reach **My account**. A user with a passkey but no codes then has
+to sign in with the passkey: a password sign-in reaches nothing and cannot add another factor.
+The rule applies to the dashboard, not to commands on the server.
 
 - **Authenticator codes** (any TOTP app): sign-in asks for a six-digit code after the password.
   A code works once. Setup shows ten recovery codes, each good for one sign-in without the app;

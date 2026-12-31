@@ -26,6 +26,7 @@ web:
   allow_http: false
   allowed_hosts: [localhost, 127.0.0.1]
   session_hours: 8
+  # require_second_factor: admins      # off (default), admins or everyone
   # public_url: https://scalar.example.internal
   # Docker publishes the dashboard on the host's 127.0.0.1 only. Keep host 127.0.0.1 and
   # allow_http false; for network access run an HTTPS reverse proxy on the host in front

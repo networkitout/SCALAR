@@ -7,7 +7,8 @@ recovery codes) and add passkeys under **My account**, and sign out their other 
 Administrators see who uses them and can reset a user; `sudo scalar web mfa-reset <user>` does
 the same on the server. Sign-ins and failed attempts are now in the administration audit log.
 Existing accounts keep working unchanged. Once somebody uses the feature, older releases refuse
-the user file instead of ignoring the second factor. New dependencies: `webauthn`, `segno`.
+the user file instead of ignoring the second factor. `web.require_second_factor: admins` (or
+`everyone`) makes it mandatory. New dependencies: `webauthn`, `segno`.
 
 **Vault backup and restore left the dashboard.** An administrator could download a backup with
 every stored password, encrypted with a passphrase of their own choice, so one stolen dashboard

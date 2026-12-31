@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 
 from scalar.administration import ACCOUNT_ACTIONS, Administration
 from scalar.cli import main as cli
-from scalar.config import Config
+from scalar.config import Config, load_config
 from scalar.control import ControlError, ControlRequest
 from scalar.runtime import Runtime
 from scalar.secrets.vault import Vault, generate_key
@@ -37,11 +37,12 @@ ORIGIN = "http://localhost"
 
 
 class Stack:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, require: str = "off") -> None:
         self.cfg = Config.model_validate({
             "paths": {"state_dir": str(root), "vault": str(root / "vault")},
             "devices": [{"name": "gateway", "nsip": "192.0.2.10", "spki_pin": "test-pin"}],
-            "web": {"allowed_hosts": ["localhost", "127.0.0.1"]}})
+            "web": {"allowed_hosts": ["localhost", "127.0.0.1"],
+                    "require_second_factor": require}})
         self.key = generate_key()
         Vault.create(self.cfg.paths.vault, self.key)
         self.users = root / "web-users.json"
@@ -421,6 +422,85 @@ def test_editing_a_user_keeps_the_second_factor(stack, browser) -> None:  # type
     update_user(stack.users, "viewer", password="another-long-test-password", role="operator")
     user = load_accounts(stack.users)["viewer"]
     assert user.totp and len(user.recovery_codes) == 10 and user.role == "operator"
+
+
+DATA = ("overview", "devices", "health", "records/findings", "configurations/gateway",
+        "trace?direction=url&query=x.example", "delivery", "settings")
+
+
+@pytest.fixture
+def strict(tmp_path: Path):  # type: ignore[no-untyped-def]
+    stack = Stack(tmp_path, "admins")
+    with TestClient(stack.app, base_url=ORIGIN) as client:
+        yield stack, Browser(client)
+
+
+def limits(browser: Browser) -> str | None:
+    value: str | None = browser.client.get("/api/session").json()["restriction"]
+    statuses = {browser.client.get(f"/api/{path}").status_code for path in DATA}
+    statuses |= {browser.post("admin/action", action="users.list").status_code,
+                 browser.post("delivery/test").status_code}
+    assert (statuses == {403}) == bool(value), statuses
+    return value
+
+
+def test_required_second_factor_covers_every_data_route(strict) -> None:  # type: ignore[no-untyped-def]
+    stack, _browser = strict
+    covered = {path.split("?")[0].split("/")[0] for path in DATA} | {"admin", "delivery"}
+    open_routes = {"auth", "login", "logout", "session", "reauth", "account"}
+    routes = {route.path.split("/")[2] for route in stack.app.routes
+              if route.path.startswith("/api/")}
+    assert routes == covered | open_routes
+
+
+def test_required_second_factor_is_set_up_at_the_next_sign_in(strict) -> None:  # type: ignore[no-untyped-def]
+    _stack, browser = strict
+    browser.password()
+    assert limits(browser) == "setup"
+    secret, _recovery = browser.turn_on_codes()
+    assert limits(browser) is None
+    assert browser.post("account/totp/disable", code=code(secret)).status_code == 200
+    assert limits(browser) == "setup"
+    browser.post("logout")
+    browser.password("viewer")
+    assert browser.client.get("/api/overview").status_code == 200, "only administrators"
+
+
+def test_required_passkey_cannot_be_replaced_with_the_password(strict, device) -> None:  # type: ignore[no-untyped-def]
+    _stack, browser = strict
+    browser.password()
+    assert browser.add_passkey(device).status_code == 200
+    assert limits(browser) is None
+    key = browser.client.get("/api/account/security").json()["passkeys"][0]["id"]
+    browser.post("logout")
+    browser.password()
+    assert limits(browser) == "passkey"
+    for path, body in (("totp/start", {}), ("passkeys/start", {}), ("passkeys/remove", {"id": key})):
+        assert browser.post(f"account/{path}", **body).status_code == 403
+    browser.post("logout")
+    browser.use_passkey(device)
+    assert limits(browser) is None
+    browser.post("account/passkeys/remove", id=key)
+    assert limits(browser) == "setup"
+
+
+@pytest.mark.parametrize("written,expected", [
+    ("off", "off"), ("'off'", "off"), ("admins", "admins"), ("everyone", "everyone")])
+def test_requirement_as_written_in_the_config_file(tmp_path: Path, written: str,
+                                                   expected: str) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(f"web:\n  require_second_factor: {written}\n")
+    assert load_config(path).web.require_second_factor == expected
+    path.write_text("web:\n  require_second_factor: on\n")
+    with pytest.raises(ValueError, match="require_second_factor"):
+        load_config(path)
+
+
+def test_second_factor_can_be_required_of_everyone(tmp_path: Path) -> None:
+    with TestClient(Stack(tmp_path, "everyone").app, base_url=ORIGIN) as client:
+        browser = Browser(client)
+        browser.password("viewer")
+        assert browser.client.get("/api/overview").status_code == 403
 
 
 def test_host_recovery_and_rekey(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
