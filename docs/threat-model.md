@@ -38,7 +38,8 @@
    SSO and MFA are not built in. Settings saved from the browser cannot change appliance
    addresses, TLS trust files, credential references, new appliances or notification
    destinations (`web.allow_sensitive_settings`, host-managed and false by default), so a
-   compromised administrator session cannot redirect vault credentials to another host.
+   compromised administrator session cannot redirect vault credentials to another host. Vault
+   backup and restore are not reachable from the dashboard or the control socket.
 
 ## Threats and mitigations
 

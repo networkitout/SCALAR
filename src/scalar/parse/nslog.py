@@ -42,10 +42,13 @@ SYSLOG_TAGS: dict[str, SyslogSource] = {
 }
 INJECTION_FIELD = "Field_injection"  # field keys that appeared more than once in a message
 
+# The host is empty when the appliance has no hostName set ("... GMT  0-PPE-0 :"). A zone-like
+# word right before the PPE is a host name unless it is GMT or UTC.
 _NS_RE = re.compile(
     r"(?P<date>\d{2,4}/\d{2}/\d{2,4}):(?P<time>\d{2}:\d{2}:\d{2})\s+"
-    r"(?:(?P<tz>GMT|UTC|[A-Z]{2,5}|[+-]\d{2}:?\d{2})\s+)?"
-    r"(?P<host>\S{1,255})\s+(?P<ppe>\d{1,4}-PPE-\d{1,4})\s+:\s+"
+    r"(?:(?P<tz>GMT|UTC|(?:[A-Z]{2,5}|[+-]\d{2}:?\d{2})(?!\s+\d{1,4}-PPE-))\s+)?"
+    r"(?:(?P<host>\S{1,255})\s+)?"
+    r"(?P<ppe>\d{1,4}-PPE-\d{1,4})\s+:\s+"
     r"(?:(?P<partition>\S{1,64})\s+)?"
     r"(?P<feature>[A-Z][A-Z0-9_]{0,39})\s+(?P<event>[A-Za-z][A-Za-z0-9_]{0,39})\s+"
     r"(?P<seq>\d{1,20})\s+(?P<flag>\d{1,10})\s+:\s?(?P<msg>.*)$"
@@ -85,6 +88,8 @@ _VALUE_RES: dict[str, re.Pattern[str]] = {
     **dict.fromkeys(("Command", "Status", "Browser_type", "Group(s)", "Failure_reason"),
                     _QUOTED_VALUE),
 }
+_ADM_USER = " - ADM_User "  # 13.1 and later: the NetScaler Console user, NONE for direct logins
+_COMMAND_END = '" - Status "'
 _USER_ANCHORS = frozenset({"Client_ip", "Remote_ip"})  # appended by the appliance after User
 _TRAILING = frozenset({"Status", "Failure_reason"})  # appended last: the last occurrence wins
 _REJECTED = "Authentication is rejected for "
@@ -264,7 +269,10 @@ def extract_fields(message: str) -> dict[str, str]:
 
     An attempted username comes before the Client_ip/Remote_ip the appliance appends, so a
     User value extends to the last of those; fake fields inside it are not extracted. Keys
-    seen more than once are listed in Field_injection."""
+    seen more than once are listed in Field_injection.
+
+    Quotes inside a logged command are not always escaped (Command "login x "*""), so Command
+    extends to the Status the appliance appends after it."""
     found = _scan_fields(message)
     suspicious: set[str] = set()
     user = next((i for i, item in enumerate(found) if item.key == "User"), None)
@@ -275,8 +283,17 @@ def extract_fields(message: str) -> dict[str, str]:
             suspicious.update(item.key for item in found[user + 1:last])
             value = message[found[user].value_start:found[last].start].rstrip()
             value = value[:-1].rstrip() if value.endswith("-") else value
-            found[user] = replace(found[user], value=value)
+            name, separator, adm_user = value.rpartition(_ADM_USER)
+            found[user] = replace(found[user], value=name if separator else value)
             del found[user + 1:last]
+            if separator:
+                found.append(_Field("ADM_User", adm_user, found[user].start, 0))
+    command = next((i for i, item in enumerate(found) if item.key == "Command"), None)
+    if command is not None:
+        start = found[command].value_start
+        end = message.rfind(_COMMAND_END, start)
+        if end > start + len(found[command].value):
+            found[command] = replace(found[command], value=message[start:end])
     out: dict[str, str] = {}
     for item in found:
         name = _FIELD_NAMES.get(item.key, item.key)

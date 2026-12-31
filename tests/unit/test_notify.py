@@ -1,5 +1,7 @@
 import asyncio
 import json
+import re
+import ssl
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -121,6 +123,23 @@ async def test_webhook_slack_and_generic() -> None:
     assert json.loads(seen[1].content)["event"]["id"] == "k1"
 
 
+async def test_webhook_verifies_with_the_system_trust_store(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    system = ssl.create_default_context()
+    seen: list[object] = []
+    client = httpx.AsyncClient
+
+    def capture(**kwargs):  # type: ignore[no-untyped-def]
+        seen.append(kwargs["verify"])
+        return client(**kwargs)
+
+    monkeypatch.setattr("scalar.notify.sinks.ssl.create_default_context", lambda: system)
+    monkeypatch.setattr("scalar.notify.sinks.httpx.AsyncClient", capture)
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200))
+    await WebhookNotifier(WebhookSink(url="https://hooks.example/x"), transport=transport).send(
+        finding())
+    assert seen == [system] and system.verify_mode is ssl.CERT_REQUIRED
+
+
 async def test_siem_tcp_delivery_and_reconnect() -> None:
     received: list[bytes] = []
 
@@ -156,6 +175,12 @@ def test_slack_text_cannot_trigger_mentions_or_links() -> None:
     text = formats.slack_payload(finding)["text"]
     assert "<" not in text and ">" not in text
     assert "&lt;!channel&gt;" in text and "&amp;" in text
+
+
+def test_email_ack_command_is_safe_to_paste_into_a_shell() -> None:
+    body = formats.email_body(finding(key="rule|dev|$(reboot); `id` > /tmp/x"))
+    command = body.splitlines()[-1].removeprefix("Acknowledge with: ")
+    assert re.fullmatch(r"scalar findings ack [0-9a-f]{16}", command)
 
 
 def test_email_subject_stays_a_single_header_line() -> None:

@@ -1,6 +1,6 @@
-import base64
 import json
 import ssl
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -15,6 +15,7 @@ from scalar.runtime import Runtime
 from scalar.secrets.base import Credential
 from scalar.secrets.vault import Vault, generate_key
 from scalar.store.database import Database
+from scalar.store.snapshots import FileSnapshotStore, config_review
 from scalar.transport.nitro import PermissionDenied
 from scalar.transport.tls import PinMismatch
 from scalar.web.auth import load_accounts, set_password, update_user
@@ -118,6 +119,40 @@ async def test_appliance_error_messages_redact_registered_secrets(admin,
         await call(handler, "device.poll", {"device": "gateway"})
     assert "nitro-password" not in str(result.value)
     assert "nitro-password" not in handler.audit_path.read_text()
+
+
+async def test_acknowledge_and_approve_record_the_web_user(admin) -> None:  # type: ignore[no-untyped-def]
+    handler, _fake = admin
+    await call(handler, "device.poll", {"device": "gateway"})
+    since = datetime.now(UTC) - timedelta(hours=1)
+    baseline = next(doc for doc in handler.database.triage_findings(since)
+                    if doc["rule_id"] == "config-baseline-recorded")
+    result = await call(handler, "finding.ack", {"finding": baseline["ack_id"], "note": "ok"})
+    assert result == {"acknowledged": 1, "rule_id": "config-baseline-recorded"}
+    acknowledged = handler.database.triage_findings(since)
+    assert next(doc for doc in acknowledged if doc["ack_id"] == baseline["ack_id"])[
+        "acknowledged"]["by"].endswith("@web")
+
+    store = FileSnapshotStore(handler.rt.cfg.paths.state_dir / "configs")
+    snapshot = store.latest("gateway", "running")
+    assert snapshot is not None
+    result = await call(handler, "config.approve", {
+        "device": "gateway", "snapshot": snapshot.sha256, "note": "with nitro-password"})
+    assert result == {"approved": snapshot.sha256, "changes_since": 0}
+    review = config_review(store, "gateway")
+    assert review is not None and review.note is not None and "nitro-password" not in review.note
+    records = [json.loads(line) for line in handler.audit_path.read_text().splitlines()]
+    assert [(r["action"], r["target"]) for r in records if r["outcome"] == "completed"][-2:] == [
+        ("finding.ack", baseline["ack_id"]), ("config.approve", "gateway")]
+
+    for action, parameters, status in [
+            ("finding.ack", {"finding": "0" * 16}, 404),
+            ("config.approve", {"device": "gateway", "snapshot": "0" * 64}, 404),
+            ("config.approve", {"device": "other", "snapshot": snapshot.sha256}, 409),
+            ("config.approve", {"device": "gateway", "snapshot": "../x"}, 422)]:
+        with pytest.raises(ControlError) as error:
+            await call(handler, action, parameters)
+        assert error.value.status == status
 
 
 async def test_empty_inventory_can_be_validated_and_saved(admin) -> None:  # type: ignore[no-untyped-def]
@@ -474,31 +509,12 @@ async def test_read_only_device_operations_share_lockout_guard(admin) -> None:  
     assert fake.login_attempts == attempts
 
 
-async def test_backup_restore_preserves_host_key_and_redacts_audit(admin) -> None:  # type: ignore[no-untyped-def]
+@pytest.mark.parametrize("action", ["vault.backup", "vault.restore"])
+async def test_vault_contents_cannot_leave_through_the_control_socket(admin, action) -> None:  # type: ignore[no-untyped-def]
     handler, _fake = admin
-    paused = []
-
-    async def pause():  # type: ignore[no-untyped-def]
-        paused.append(True)
-        return {"paused": True}
-
-    handler.callbacks["monitor.pause"] = pause
-    key = handler.rt.provider.key
-    backup = await call(handler, "vault.backup", {"passphrase": PASSWORD})
-    assert b"nitro-password" not in base64.b64decode(backup["content_base64"])
-    await call(
-        handler,
-        "credentials.save",
-        {"name": "sc_nitro", "username": "sc_nitro", "password": "different-password"},
-    )
-    await call(
-        handler,
-        "vault.restore",
-        {"passphrase": PASSWORD, "backup": backup["content_base64"], "confirmation": "RESTORE"},
-    )
-    assert paused and handler.rt.provider.key == key
-    assert handler.rt.provider.vault.get("sc_nitro").reveal_password() == "nitro-password"
-    assert PASSWORD not in handler.audit_path.read_text()
+    with pytest.raises(ControlError) as error:
+        await call(handler, action, {"passphrase": PASSWORD})
+    assert error.value.status == 403
 
 
 async def test_offline_tools_and_generated_setup_are_available(admin) -> None:  # type: ignore[no-untyped-def]

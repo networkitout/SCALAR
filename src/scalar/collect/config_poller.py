@@ -11,8 +11,11 @@ Each tick:
    * saved has lines running lacks   -> config-saved-tamper (critical: ns.conf edited on disk,
                                         persists across reboot, never seen in running)
    * running != saved                -> config-drift (unsaved changes), once per drift state
-The first tick only records a baseline. Running/saved changes carry their attribution and the
-audit feed's status (from_config_diff), looked up only when such a change is found.
+The first tick has nothing to compare with, so it assesses the configuration it accepts and
+reports it once for review (config-baseline-recorded). A device whose baseline was recorded
+before that assessment existed gets it on its next tick. Running/saved changes carry their
+attribution and the audit feed's status (from_config_diff), looked up only when such a change
+is found.
 """
 
 from __future__ import annotations
@@ -26,13 +29,14 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from scalar.detect.config_diff import ConfigDiff, diff_lines
-from scalar.detect.config_forensics import analyze_config
+from scalar.detect.config_forensics import analyze_config, config_inventory
 from scalar.detect.config_risk import RiskRules
 from scalar.detect.findings import (
     AuditStatus,
     Finding,
     finding_document,
     finding_from_document,
+    from_config_baseline,
     from_config_diff,
     from_forensic_report,
 )
@@ -87,7 +91,8 @@ class ConfigPoller:
             marker = {key: str(probe.get(key)) for key in
                       ("lastconfigchangedtime", "lastconfigsavetime", "configchanged")}
             last_full = state.get("last_full")
-            due = last_full is None or now - datetime.fromisoformat(last_full) >= self.full_refresh
+            due = (last_full is None or not state.get("baseline_assessed")
+                   or now - datetime.fromisoformat(last_full) >= self.full_refresh)
             if not due and marker == state.get("marker"):
                 return []
             inflight = {"running": await client.running_config(),
@@ -181,6 +186,17 @@ class ConfigPoller:
                 findings += self._tamper_check(r_lines, s_lines, snap_s.sha256[:12], marker,
                                                prev_s.meta)
 
+        if not state.get("baseline_assessed"):
+            checks = list(analyze_config(running, device=self.device).checks)
+            if s_norm != r_norm:
+                checks += analyze_config(saved, device=self.device).checks
+            findings.append(from_config_baseline(
+                self.device, checks, config_inventory(running), snapshot_sha=snap_r.sha256,
+                observed_at=now))
+            if not any(f.rule_id == "config-saved-tamper" for f in findings):
+                findings += self._tamper_check(r_lines, s_lines, snap_s.sha256[:12], marker, None)
+            state["baseline_assessed"] = now.isoformat()
+
         drift_id = f"{r_norm[:12]}-{s_norm[:12]}"
         if r_norm != s_norm:
             if state.get("drift_reported") != drift_id:
@@ -194,11 +210,13 @@ class ConfigPoller:
         return findings
 
     def _tamper_check(self, r_lines: list[str], s_lines: list[str], snap_id: str,
-                      marker: dict[str, str], prev_meta: dict[str, Any]) -> list[Finding]:
+                      marker: dict[str, str], prev_meta: dict[str, Any] | None) -> list[Finding]:
         """A normal `save config` writes the running config, so after a save every saved
-        line exists in running. Saved-only lines mean ns.conf was edited outside the CLI."""
+        line exists in running. Saved-only lines mean ns.conf was edited outside the CLI.
+        Without ``prev_meta`` (a baseline) only the appliance's own state can contradict it."""
         extra = sorted(set(s_lines) - set(r_lines))
-        save_time_moved = prev_meta.get("lastconfigsavetime") != marker["lastconfigsavetime"]
+        save_time_moved = (prev_meta is None or
+                           prev_meta.get("lastconfigsavetime") != marker["lastconfigsavetime"])
         appliance_says_saved = marker["configchanged"].lower() in ("false", "0")
         # Save-then-modify within one poll interval also leaves saved-only lines, but then
         # the save time moved and the appliance reports unsaved changes. Only flag when the
@@ -219,6 +237,7 @@ class ConfigPoller:
                      "running config"
                      + ("" if save_time_moved else " and the last-save time did not change")
                      + ". They will be applied at the next reboot. Check for persistence."),
-            evidence={**f.evidence, "save_time_moved": save_time_moved},
+            evidence={**f.evidence,
+                      "save_time_moved": save_time_moved if prev_meta is not None else None},
             mitre=("T1037", "T1554"),
         )]

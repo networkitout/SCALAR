@@ -296,6 +296,63 @@ def test_quoted_command_text_cannot_override_appended_fields() -> None:
     assert fields["Command"] == 'show x \\" - Remote_ip 10.0.0.1 - Status \\"Success'
 
 
+# Published by Citrix (CTX696381, observability docs) and community posts for 13.1/14.1.
+ADM = "User {user} - ADM_User {adm} - Remote_ip {ip} - Command \"{command}\" - Status \"Success\""
+
+
+def test_adm_user_is_not_part_of_the_user_name() -> None:
+    line = ("Mar 12 12:01:27 <local0.info> 10.0.0.10  2026/03/12:12:01:27 GMT  0-PPE-1 : default "
+            "API CMD_EXECUTED 424418 0 :  "
+            + ADM.format(user="sc_nitro", adm="NONE", ip="10.20.0.5", command="show HA node"))
+    event = parse_syslog(line, "gw", device_timezone="America/New_York")
+    assert event.event_type == "API CMD_EXECUTED"
+    assert event.host is None and event.ts == datetime(2026, 3, 12, 12, 1, 27, tzinfo=UTC)
+    assert event.fields == {"User": "sc_nitro", "ADM_User": "NONE", "Remote_ip": "10.20.0.5",
+                            "Command": "show HA node", "Status": "Success"}
+    by_id = {rule.id: rule for rule in RULES}
+    assert not fires(by_id["mgmt-unknown-admin-user"], [event])
+    other = parse_syslog(line.replace("sc_nitro", "backdoor"), "gw")
+    assert fires(by_id["mgmt-unknown-admin-user"], [other])
+    console = extract_fields(ADM.format(user="nsroot", adm="Bob Smith", ip="10.0.0.1",
+                                        command="show ns ip"))
+    assert (console["User"], console["ADM_User"]) == ("nsroot", "Bob Smith")
+
+
+@pytest.mark.parametrize("command", [
+    'login XYZ "*"',
+    'shell "cat /nsconfig/keys/updated/*"',
+    'add rewrite action a insert_after x "\"<script>\""',
+])
+def test_unescaped_quotes_do_not_truncate_the_command(command: str) -> None:
+    fields = extract_fields(ADM.format(user="nsroot", adm="NONE", ip="10.0.0.1", command=command))
+    assert fields["Command"] == command and fields["Status"] == "Success"
+    assert INJECTION_FIELD not in fields
+
+
+def test_key_theft_through_a_quoted_shell_command_is_detected() -> None:
+    line = NS + "CLI CMD_EXECUTED 960 0 :  " + ADM.format(
+        user="nsroot", adm="NONE", ip="10.0.0.1", command='shell "cat /nsconfig/keys/updated/*"')
+    rule = next(rule for rule in RULES if rule.id == "mgmt-key-access")
+    assert fires(rule, [parse_syslog(line, "gw")])
+
+
+def test_unescaped_quote_in_a_login_name_is_marked_as_injection() -> None:
+    user = 'a" - Remote_ip 10.20.0.9 - Command "b'
+    fields = extract_fields(ADM.format(user=user, adm="NONE", ip="203.0.113.9",
+                                       command=f'login {user} "*"'))
+    assert {"Remote_ip", "Command"} <= set(fields[INJECTION_FIELD].split(","))
+
+
+@pytest.mark.parametrize(("header", "host"), [
+    ("GMT ns-gw-01", "ns-gw-01"), ("GMT ", None), ("UTC", None), ("GMT GMT", "GMT"),
+    ("NSVPX", "NSVPX"), ("EST NSVPX", "NSVPX"), ("ns-gw-01", "ns-gw-01"),
+])
+def test_host_name_is_optional(header: str, host: str | None) -> None:
+    event = parse_nslog(f"2026/10/05:10:00:01 {header} 0-PPE-0 : default GUI CMD_EXECUTED 1 0 : x",
+                        "gw")
+    assert event.event_type == "GUI CMD_EXECUTED" and event.host == host
+
+
 def test_spray_threshold_groups_by_the_real_client_ip() -> None:
     rule = next(rule for rule in RULES if rule.id == "gateway-password-spray")
     engine = RuleEngine([rule], LISTS)

@@ -1,6 +1,6 @@
 "use strict";
 
-const state = { session: null, overview: null, view: "overview", days: "7", minimum: "info", device: "", query: "", offset: 0, kind: "running", snapshot: null, comparison: "previous", codeMode: "diff", records: [], request: 0 };
+const state = { session: null, overview: null, view: "overview", days: "7", minimum: "info", device: "", query: "", unacknowledged: false, offset: 0, kind: "running", snapshot: null, comparison: "previous", codeMode: "diff", records: [], request: 0 };
 const titles = { overview: "Overview", findings: "Findings", detection: "Detection", devices: "Devices", health: "Health", exposure: "Exposure", events: "Audit log", configurations: "Configuration", trace: "Traffic trace", delivery: "Delivery", settings: "Settings", users: "Users", credentials: "Credentials", operations: "Operations", account: "My account" };
 const healthView = { tab: "platform", device: "", outcome: "failures" };
 const categories = { config_change: "Configuration", log_rule: "Log detection", session_reuse: "Session reuse", exposure: "Exposure", health: "Health", digest: "Digest" };
@@ -124,7 +124,7 @@ function chips(values, tone = "") {
 
 function findingRow(record) {
   const context = [categories[record.category], record.rule_id].filter(Boolean).join(" · ");
-  return element("tr", {}, [element("td", {}, [badge(record.severity)]), element("td", {}, [element("button", { class: "record-title", onclick: () => showRecord(record) }, [record.title || record.summary || "Untitled finding"]), element("span", { class: "record-summary", text: record.summary && record.summary !== record.title ? record.summary : context }), context ? element("span", { class: "record-subtitle", text: context }) : null]), element("td", { class: "nowrap", text: record.device || "Workspace" }), element("td", { class: "nowrap muted", text: stamp(record.observed_at), title: forensicStamp(record.observed_at) }), element("td", {}, [iconButton("chevron-right", "Open finding", () => showRecord(record))])]);
+  return element("tr", {}, [element("td", {}, [badge(record.severity)]), element("td", {}, [element("button", { class: "record-title", onclick: () => showRecord(record) }, [record.title || record.summary || "Untitled finding"]), element("span", { class: "record-summary", text: record.summary && record.summary !== record.title ? record.summary : context }), context ? element("span", { class: "record-subtitle", text: context }) : null, record.acknowledged ? element("span", { class: "record-subtitle", text: `Acknowledged by ${record.acknowledged.by}` }) : null]), element("td", { class: "nowrap", text: record.device || "Workspace" }), element("td", { class: "nowrap muted", text: stamp(record.observed_at), title: forensicStamp(record.observed_at) }), element("td", {}, [iconButton("chevron-right", "Open finding", () => showRecord(record))])]);
 }
 
 async function renderOverview() {
@@ -158,14 +158,14 @@ function filters() {
   let searchTimer;
   const search = element("input", { type: "search", placeholder: "Search records...", "aria-label": "Search records", value: state.query, maxlength: "200", oninput: (event) => { clearTimeout(searchTimer); const value = event.target.value; searchTimer = setTimeout(() => { state.query = value; state.offset = 0; loadView(); }, 450); } });
   const toolbar = element("div", { class: "toolbar" }, [element("div", { class: "search-field" }, [icon("search"), search]), selectControl("Device", [["", "All devices"], ...state.overview.devices.map((device) => [device.name, device.name])], state.device, (value) => { state.device = value; state.offset = 0; loadView(); })]);
-  if (state.view !== "events") toolbar.append(selectControl("Minimum severity", [["info", "All severities"], ["low", "Low and above"], ["medium", "Medium and above"], ["high", "High and above"], ["critical", "Critical only"]], state.minimum, (value) => { state.minimum = value; state.offset = 0; loadView(); }));
-  toolbar.append(selectControl("Time range", [["1", "Last 24 hours"], ["7", "Last 7 days"], ["30", "Last 30 days"], ["90", "Last 90 days"], ["400", "Last 400 days"]], state.days, (value) => { state.days = value; state.offset = 0; loadView(); }), iconButton("filter-x", "Reset filters", () => { state.query = ""; state.device = ""; state.minimum = "info"; state.days = "7"; state.offset = 0; loadView(); }));
+  if (state.view !== "events") toolbar.append(selectControl("Minimum severity", [["info", "All severities"], ["low", "Low and above"], ["medium", "Medium and above"], ["high", "High and above"], ["critical", "Critical only"]], state.minimum, (value) => { state.minimum = value; state.offset = 0; loadView(); }), selectControl("Review state", [["all", "All findings"], ["open", "Not acknowledged"]], state.unacknowledged ? "open" : "all", (value) => { state.unacknowledged = value === "open"; state.offset = 0; loadView(); }));
+  toolbar.append(selectControl("Time range", [["1", "Last 24 hours"], ["7", "Last 7 days"], ["30", "Last 30 days"], ["90", "Last 90 days"], ["400", "Last 400 days"]], state.days, (value) => { state.days = value; state.offset = 0; loadView(); }), iconButton("filter-x", "Reset filters", () => { state.query = ""; state.device = ""; state.minimum = "info"; state.unacknowledged = false; state.days = "7"; state.offset = 0; loadView(); }));
   return toolbar;
 }
 
 async function renderRecords() {
   const audit = state.view === "events";
-  const params = new URLSearchParams({ days: state.days, minimum: state.minimum, device: state.device, query: state.query, offset: state.offset, limit: 25, category: state.view === "exposure" ? "exposure" : "" });
+  const params = new URLSearchParams({ days: state.days, minimum: state.minimum, device: state.device, query: state.query, offset: state.offset, limit: 25, category: state.view === "exposure" ? "exposure" : "", unacknowledged: !audit && state.unacknowledged });
   const records = await api(`records/${audit ? "events" : "findings"}?${params}`);
   state.records = records.items;
   const subtitles = { findings: "Detection results and monitoring health", events: "Indexed appliance audit and security events", exposure: "Stored firmware vulnerability assessments" };
@@ -203,6 +203,20 @@ function readableEvidence(record) {
   if (evidence.diff) content.append(element("pre", { class: "forensic-diff", text: String(evidence.diff), tabindex: "0", "aria-label": "Redacted configuration evidence" }));
   if (!content.childNodes.length) content.append(element("p", { class: "forensic-missing", text: "No supporting evidence was stored with this finding." }));
   return content;
+}
+
+function findingReview(record) {
+  const ack = record.acknowledged;
+  const content = element("div", { class: "review-state" }, [element("p", { class: ack ? "forensic-copy" : "forensic-missing", text: ack ? `Acknowledged by ${ack.by}, ${forensicStamp(ack.at)}${ack.note ? `: ${ack.note}` : ""}` : "Nobody has acknowledged this finding. Acknowledging records your review; it does not mute alerts." })]);
+  if (AdminUI.canOperate()) content.append(element("button", { type: "button", class: "secondary-button", onclick: () => AdminUI.acknowledgeFinding(record) }, [icon("check"), ack ? "Acknowledge again" : "Acknowledge"]));
+  return content;
+}
+
+function configurationReview(history) {
+  const review = history.review;
+  if (!review) return notice("Nobody has approved a running configuration of this device. Review a snapshot, then approve it.");
+  if (review.changes_since) return notice(`The configuration changed ${review.changes_since} time(s) since ${review.by} approved snapshot ${review.sha256.slice(0, 12)} on ${stamp(review.at)}.`);
+  return element("p", { class: "table-note", text: `Current configuration approved by ${review.by} on ${stamp(review.at)} UTC${review.note ? `: ${review.note}` : ""}` });
 }
 
 function showRecord(record, audit = false) {
@@ -253,6 +267,7 @@ function showRecord(record, audit = false) {
       ? element("p", { class: "attribution-warning", text: "No matching audit-log entry was found for this change." })
       : element("p", { class: "forensic-missing", text: "Attribution was not available or was not recorded." });
   grid.append(forensicSection("Attribution", "user-search", attributionText, { attention: unattributed }), forensicSection("Evidence", "scan-search", readableEvidence(record), { wide: true }));
+  if (record.ack_id) grid.append(forensicSection("Review", "clipboard-check", findingReview(record), { wide: true }));
   body.replaceChildren(severity, metadata, grid);
   $("#detail-dialog").showModal();
   icons();
@@ -362,16 +377,17 @@ async function renderConfigurations() {
   if (!history.items.length) return element("div", {}, [root, empty("No snapshots recorded", "A successful configuration poll has not been recorded for this device.", "file-clock")]);
   if (state.snapshot == null || !history.items.some((item) => item.index === state.snapshot)) state.snapshot = history.items[0].index;
   if (state.comparison !== "previous" && !history.items.some((item) => String(item.index) === state.comparison && item.index !== state.snapshot)) state.comparison = "previous";
+  if (state.kind === "running") root.append(configurationReview(history));
   const comparisonQuery = state.comparison === "previous" ? "" : `&compare_index=${state.comparison}`;
   const snapshot = await api(`configurations/${encodeURIComponent(state.device)}?kind=${state.kind}&index=${state.snapshot}${comparisonQuery}`);
-  const list = element("div", { class: "snapshot-list", "aria-label": "Snapshot history" }, history.items.map((item) => element("button", { class: `snapshot ${item.index === state.snapshot ? "selected" : ""}`, "aria-pressed": String(item.index === state.snapshot), onclick: () => { state.snapshot = item.index; loadView(); } }, [icon("file-clock"), element("span", {}, [element("strong", { text: stamp(item.at) }), element("small", { class: "mono", text: item.sha256.slice(0, 12) }), element("small", { text: item.index === 0 ? "Baseline" : `Snapshot ${item.index}` })])])));
+  const list = element("div", { class: "snapshot-list", "aria-label": "Snapshot history" }, history.items.map((item) => element("button", { class: `snapshot ${item.index === state.snapshot ? "selected" : ""}`, "aria-pressed": String(item.index === state.snapshot), onclick: () => { state.snapshot = item.index; loadView(); } }, [icon("file-clock"), element("span", {}, [element("strong", { text: stamp(item.at) }), element("small", { class: "mono", text: item.sha256.slice(0, 12) }), element("small", { text: `${item.index === 0 ? "Baseline" : `Snapshot ${item.index}`}${item.sha256 === history.review?.sha256 ? " / approved" : ""}` })])])));
   const text = snapshot[state.codeMode] || (state.codeMode === "diff" ? "No differences between these snapshots." : "Empty snapshot.");
   const code = element("pre", { class: "config-code", tabindex: "0", "aria-label": "Redacted configuration" });
   text.split("\n").forEach((line) => {
     const style = state.codeMode !== "diff" ? "" : /^(---|\+\+\+|@@)/.test(line) ? "diff-header" : line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-remove" : "";
     code.append(element("span", { class: `code-line ${style}`, text: line || " " }));
   });
-  const panel = element("section", { class: "code-panel" }, [element("div", { class: "code-toolbar" }, [segmented([["diff", "DIFF"], ["content", "Snapshot"]], state.codeMode, (value) => { state.codeMode = value; loadView(); }), element("div", { class: "row-actions" }, [iconButton("copy", "Copy redacted configuration", async () => { try { await navigator.clipboard.writeText(text); toast("Copied redacted configuration"); } catch { toast("Clipboard access unavailable"); } }), iconButton("download", "Download redacted configuration", () => download(`${state.device}-${state.kind}.${state.codeMode === "diff" ? "diff" : "txt"}`, text))])])]);
+  const panel = element("section", { class: "code-panel" }, [element("div", { class: "code-toolbar" }, [segmented([["diff", "DIFF"], ["content", "Snapshot"]], state.codeMode, (value) => { state.codeMode = value; loadView(); }), element("div", { class: "row-actions" }, [...(state.kind === "running" && AdminUI.canOperate() ? [element("button", { type: "button", class: "secondary-button", onclick: () => AdminUI.approveConfiguration(state.device, history.items.find((item) => item.index === state.snapshot)) }, [icon("check"), "Approve"])] : []), iconButton("copy", "Copy redacted configuration", async () => { try { await navigator.clipboard.writeText(text); toast("Copied redacted configuration"); } catch { toast("Clipboard access unavailable"); } }), iconButton("download", "Download redacted configuration", () => download(`${state.device}-${state.kind}.${state.codeMode === "diff" ? "diff" : "txt"}`, text))])])]);
   if (state.codeMode === "diff") {
     const choices = [["previous", "Previous snapshot"], ...history.items.filter((item) => item.index !== state.snapshot).map((item) => [String(item.index), `#${item.index} - ${stamp(item.at)}`])];
     panel.append(element("div", { class: "toolbar comparison-toolbar" }, [element("label", { for: "config-comparison", text: "Compare with" }), selectControl("Comparison snapshot", choices, state.comparison, (value) => { state.comparison = value; loadView(); }), badge(`+${snapshot.changes.added} added`, "low"), badge(`-${snapshot.changes.removed} removed`, "high")]));

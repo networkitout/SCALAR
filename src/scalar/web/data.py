@@ -16,8 +16,16 @@ from scalar.config import Config
 from scalar.detect.severity import Severity
 from scalar.parse.nsconf import redact_config
 from scalar.redact import registry
-from scalar.store.database import Database, events, findings, outbox
-from scalar.store.snapshots import FileSnapshotStore
+from scalar.store.database import (
+    Database,
+    ack_covers,
+    events,
+    findings,
+    latest_acks,
+    outbox,
+    with_ack,
+)
+from scalar.store.snapshots import FileSnapshotStore, config_review
 from scalar.trace.index import index_progress, load_objects
 from scalar.trace.resolve import Estate, ServerQuery, UrlQuery, trace_server, trace_url
 
@@ -192,11 +200,17 @@ class WebData:
         query: str,
         offset: int,
         limit: int,
+        unacknowledged: bool = False,
     ) -> dict[str, Any]:
         table = findings if kind == "findings" else events
+        latest = latest_acks()
+        source = (findings.outerjoin(latest, ack_covers(latest)) if kind == "findings"
+                  else events)
         criteria = [table.c.observed_at >= datetime.now(UTC) - timedelta(days=days)]
         if kind == "findings":
             criteria.append(findings.c.severity >= int(Severity.parse(minimum)))
+            if unacknowledged:
+                criteria.append(latest.c.id.is_(None))
         if device:
             self.cfg.device(device)
             criteria.append(table.c.document["device"].as_string() == device)
@@ -205,15 +219,19 @@ class WebData:
         if query:
             criteria.append(cast(table.c.document, Text).icontains(query, autoescape=True))
         with self.database.engine.connect() as connection:
-            total = connection.scalar(select(func.count()).select_from(table).where(*criteria))
+            total = connection.scalar(select(func.count()).select_from(source).where(*criteria))
+            acks = ((latest.c.acknowledged_at, latest.c.actor, latest.c.note)
+                    if kind == "findings" else ())
             rows = connection.execute(
-                select(table.c.id, table.c.document)
+                select(table.c.id, table.c.document, *acks)
+                .select_from(source)
                 .where(*criteria)
                 .order_by(table.c.observed_at.desc(), table.c.id)
                 .offset(offset)
                 .limit(limit)
             )
-            documents = [{**row.document, "id": row.id} for row in rows]
+            documents = [{**(with_ack(row.document, row.acknowledged_at, row.actor, row.note)
+                             if acks else row.document), "id": row.id} for row in rows]
         return {
             "items": registry.scrub_value(documents),
             "total": total,
@@ -235,6 +253,11 @@ class WebData:
             for number, snapshot in enumerate(history)
         ][-200:]
         result: dict[str, Any] = {"device": device, "kind": kind, "items": list(reversed(items))}
+        if kind == "running":
+            review = config_review(store, device)
+            result["review"] = {
+                "sha256": review.sha256, "at": review.at.isoformat(), "by": review.by,
+                "note": review.note, "changes_since": review.changes_since} if review else None
         if index is not None:
             if not 0 <= index < len(history):
                 raise KeyError("snapshot not found")

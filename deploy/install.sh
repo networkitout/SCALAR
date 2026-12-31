@@ -46,7 +46,7 @@ verify_installation() {
     systemd-analyze verify /etc/systemd/system/scalar.service \
         /etc/systemd/system/scalar-web.service >/dev/null \
         || die "installed systemd units failed verification"
-    runuser -u scalar -- psql -XAt -d scalar -c "SELECT 1" | grep -qx 1 \
+    [[ $(runuser -u scalar -- psql -XAt -d scalar -c "SELECT 1") == 1 ]] \
         || die "scalar service user cannot connect to the local database"
     echo "    scalar $installed_version: CLI, config, units, and database verified"
 }
@@ -109,7 +109,8 @@ preflight
 
 echo "==> packages"
 apt-get update -qq
-if ! apt-cache policy postgresql-16 2>/dev/null | grep -q 'Candidate: [0-9]'; then
+# No `| grep -q` here: it exits at the first match, and pipefail then reports apt-cache's SIGPIPE.
+if [[ $(LC_ALL=C apt-cache policy postgresql-16 2>/dev/null) != *"Candidate: "[0-9]* ]]; then
     die "postgresql-16 is not available from this host's apt sources; add the PostgreSQL" \
         "apt repository (https://wiki.postgresql.org/wiki/Apt) and run this installer again"
 fi

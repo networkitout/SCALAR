@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+**Vault backup and restore left the dashboard.** An administrator could download a backup with
+every stored password, encrypted with a passphrase of their own choice, so one stolen dashboard
+password was enough to read every appliance credential. Both now run on the server only:
+`sudo scalar vault backup|restore`. The control socket refuses the old actions.
+
+**Installer.** `deploy/install.sh` stopped on a fresh Ubuntu 24.04 with "postgresql-16 is not
+available", although it was: the check broke when `grep` found its match before `apt-cache` had
+finished. The database check of `--verify-only` had the same flaw.
+
+**Webhooks and internal CAs.** Webhook certificates are now checked against the server's trust
+store, like SMTP and the SIEM, so an endpoint signed by a CA you installed with
+`update-ca-certificates` works.
+
+**Log format of current firmware.** Checked against log lines published by Citrix for 13.1 and
+14.1, which differ from the format SCALAR expected:
+
+- `User nsroot - ADM_User NONE - Remote_ip ...` was read as a user named
+  `nsroot - ADM_User NONE`. No administrator matched `syslog.admin_users`, so every command
+  raised `mgmt-unknown-admin-user`, and attributions showed the wrong name.
+- Commands are logged with unescaped quotes. Text after the first inner quote was lost, so
+  `shell "cat /nsconfig/keys/..."` did not trigger `mgmt-key-access`.
+- Lines from an appliance without a host name were read with the wrong time zone if the
+  device's `timezone` was not UTC.
+
+The summary of a configuration change now names the account behind each privileged grant
+instead of leaving the list empty.
+
 **Advisory data (2026-12-29).** The CVE table now covers Citrix bulletins CTX697305
 (November 12) and CTX697390 (December 10). Minimum safe builds are now 14.1-73.64,
 13.1-64.43 and 13.1-FIPS/NDcPP 37.296. Both bulletins include flaws that need no special
@@ -9,8 +36,36 @@ configuration, so every older build is reported as vulnerable: expect new exposu
 after upgrading. The bulletins' other CVEs, mostly for features SCALAR does not detect, are described in
 comments in `cve_builds.yaml`.
 
+**Acknowledging findings.** Notification emails told responders to run `scalar findings ack`,
+which did not exist, and printed the raw dedup key, whose `|` characters a shell would treat as
+pipes. The command now exists and takes a short hexadecimal id:
+
+- `scalar findings ack <id> [--note "..."]` records who reviewed a finding and when. It does
+  not mute anything: a recurrence is delivered as before and shows as unacknowledged.
+- `scalar findings` shows each id and acknowledgement; `--unacked` lists only open findings.
+  `--json` adds `ack_id` and `acknowledged`.
+- The `finding_acks` table is created automatically and follows `retention.findings_days`.
+
 **Dependencies.** `requirements.lock` is regenerated to match the minimum versions in
-`pyproject.toml` (psycopg 3.3.10 or later).
+`pyproject.toml` (psycopg 3.3.10, sqlalchemy 2.1.10, typer 0.30.1 and uvicorn 0.58.0, or
+later).
+
+**Reviews in the dashboard.** Findings show who acknowledged them and can be filtered to those
+nobody has. Operators and administrators can acknowledge a finding from its details, and
+approve a running-configuration snapshot from **Configuration**. Both are recorded in the
+administration audit trail; viewers see them but cannot change them.
+
+**Configuration baseline.** The first poll of a device used to accept its configuration
+silently, even if it was already compromised. It now raises one `config-baseline-recorded`
+finding with the forensic checks' results and an inventory to review. **After upgrading, expect
+one such finding per device already monitored.**
+
+- `scalar config approve <device> <snapshot>` records who reviewed a running configuration.
+  `scalar status` shows the approval and how many changes followed it.
+- An `ns.conf` edited on disk before SCALAR's first poll is reported as `config-saved-tamper`
+  when the appliance claims to have no unsaved changes.
+- Fix: the forensic checks no longer call a command policy unrestricted when it only allows
+  `show` and `stat` commands, as SCALAR's own `scalar_ro` policy does.
 
 **Documentation.** The README now starts with installation: a table to choose between the
 native, Docker and Docker Desktop installs, a shared "What goes in config.yaml" guide, and

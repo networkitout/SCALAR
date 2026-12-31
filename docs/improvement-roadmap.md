@@ -79,6 +79,7 @@ Each item is high impact and roughly M effort. The order is the recommended buil
    - *(config-fim-systemfile, gap-collect-crash-artifacts)*
    - **Status: built against the emulator, not yet validated on an appliance.** The code is in `collect/fim.py`, with `NitroClient.list_files`/`walk_files`, `fim_loop` in the daemon, the opt-in `devices[].fim.enabled` and `defaults.fim`, and the `sc_fim` account snippet. Operator notes are in `docs/operations.md` under "File-integrity monitoring". The feasibility spike is the `prod_probe` test `tests/prod/test_fim_feasibility.py`; run it before enabling FIM on any device. An adversarial review found 8 defects: content that went unverified silently, lost or mis-graded changes, and gaps in the SSH-key deny list. All 8 were fixed and each has a regression test in `tests/unit/test_fim.py`. Known limit: symlinks inside watched directories cannot be told apart through NITRO. See "Needs validation on a real appliance" below.
 2. **Assess the first baseline instead of trusting it.** The first poll silently accepts a config that may already be compromised. Run the forensic state checks on the baseline, emit a `baseline-inventory` finding (users, cmdPolicies, page-injection actions, auth servers, syslog destinations, management IPs), and add `scalar config approve`. *(config-baseline-unassessed)*
+   - **Status: built against the emulator, not yet validated on an appliance.** The first poll raises one `config-baseline-recorded` finding with the check results and the inventory; `scalar config approve` records the review and `status` shows it. The dashboard shows and sets approvals.
 3. **Self-audit canary.** The monitor's own NITRO `show` calls should appear as `CMD_EXECUTED` in the forwarded audit log. Arm the check per device once it has been seen. Alert when it disappears, which means audit logging or forwarding was altered while other traffic still flows. Also alert when the monitor's own account is used from another IP. *(pipeline-self-audit-canary)*
 4. **Appliance telemetry poller.** Poll `stat ns`, `hanode` and `nsversion` every `intervals.stats` seconds (the setting exists but is unused). Detect reboots (and force a full config fetch), HA failovers, degraded nodes, disk pressure, firmware upgrades and downgrades, and unmonitored HA peers. Feed a boot id into `SessionTracker` to stop false session-reuse findings after reboots. Print post-patch session-kill reminders once every node is fixed. *(pipeline-appliance-telemetry-missing, zeroday-post-patch-verification)*
 5. **Zero-day content agility.**
@@ -103,6 +104,7 @@ Each item is high impact and roughly M effort. The order is the recommended buil
    - narrow the printed `scalar_ro` policy so `show system file` covers only `/var/log`;
    - have the daemon verify its own account's bindings.
    - *(sec-web-daemon-privsep-nominal, sec-monitor-tamper-not-alerted, sec-nitro-account-overbroad-unverified)*
+   - **Status: partly done.** `vault.backup`/`vault.restore` are gone from the web and the control socket. The other items are open.
 8. **HA secondaries send no management logs.** NetScaler does not export management logs (shell, access, auth) from HA secondaries over TCP by default, and the printed snippet uses TCP. Add a posture check that the `auditsyslogaction` pointing here includes SHELL and ACCESS for this firmware, partition and HA role. Also add a scheduled read-only NITRO log pull from secondaries to reconcile against syslog, which also catches logs wiped on the box. *(gap-collect-nitro-log-pull-reconciliation, logdet-per-source-coverage-blindness)*
 
 ## Tier 2: strengthen detection and triage
@@ -117,7 +119,7 @@ Each item is high impact and roughly M effort. The order is the recommended buil
 **Config detection**
 - Credential-exfiltration channels: `HTTP.REQ.USER.PASSWD`/body reads in callouts, rewrite and message actions; HTTP callouts; AppFlow; responder htmlpage. *(config-credential-exfil-channels)*
 - Certificate content swaps, e.g. the SAML IdP signing cert. Compare `certkeydigest` from `GET sslcertkey`. *(config-certkey-content-drift)*
-- Effective-privilege graph for cmdPolicies. This replaces the `.*` heuristic, which false-positives on SCALAR's own policy and misses `^shell` grants. *(config-cmdpolicy-privilege-graph)*
+- Effective-privilege graph for cmdPolicies. This replaces the `.*` heuristic, which still flags other narrow policies that contain a wildcard and misses `^shell` grants. (SCALAR's own read-only policy no longer triggers it.) *(config-cmdpolicy-privilege-graph)*
 - Inventory outbound destinations (auth servers, syslog targets, callouts) and alert when one appears or changes. *(config-egress-trust-allowlist)*
 - Per-feature semantics for `enable ns feature`, so that disabling AppFw or Bot is visible. *(config-feature-list-semantics)*
 - Wire `config_intelligence.yaml` into one data-driven state engine. *(config-intelligence-unwired)*
@@ -135,7 +137,7 @@ Each item is high impact and roughly M effort. The order is the recommended buil
 - Capture volatile evidence automatically when a critical finding fires. *(gap-alert-triggered-volatile-capture)*
 
 **Triage and response**
-- **Missing `findings ack`:** the email footer tells responders to run it, but it does not exist. Add an ack/assign/resolve/false-positive/suppress lifecycle on top of the existing RBAC and audit trail. *(alert-no-triage-lifecycle)*
+- **Finding lifecycle:** `scalar findings ack` now exists (it records the reviewer and mutes nothing). The dashboard shows and sets acknowledgements. Still to do: add assign/resolve/false-positive/suppress on top of the existing RBAC and audit trail. *(alert-no-triage-lifecycle)*
 - A per-device compromise assessment status, *clean / unknown / suspicious*, with "unknown" whenever telemetry is missing, plus per-device compound escalation. *(alert-no-compromise-assessment, alert-no-compound-escalation)*
 - Response guidance: post-patch session kills, "preserve evidence before patching" (CISA 2026-09-27 and CTX694799), and IR evidence bundles with archive hash-chain references. *(alert-response-guidance-gaps, alert-evidence-bundle)*
 - Stateful findings (exposure, health) should send "resolved" instead of re-paging CRITICAL every day. *(alert-stateful-findings-repage)*
@@ -157,7 +159,7 @@ Each item is high impact and roughly M effort. The order is the recommended buil
 
 ## Needs validation on a real appliance
 
-- **Syslog framing per firmware.** 14.1-29+ exports management logs as RFC 5424. Capture samples from the raw archive and confirm the classifier's tag map.
+- **Syslog framing per firmware.** The `CMD_EXECUTED` format is checked against lines published by Citrix (`ADM_User`, unescaped quotes, empty host name). 14.1-29+ exports management logs as RFC 5424. Capture samples from the raw archive and confirm the classifier's tag map.
 - **File-integrity monitoring (Tier 1.1).** Run `tests/prod/test_fim_feasibility.py` (marker `prod_probe`) on an HA secondary of 13.1, 13.1-FIPS and 14.1, as `sc_fim` and once as `sc_nitro`, and confirm:
   - **Paths:** which watched directories each account can list and read; whether `/nsconfig`, `/var/pubkey`, `/var/cron/tabs` and `/etc` are listable through NITRO at all; and whether firmware restricts `systemfile` to a fixed set of locations.
   - **Listing shape:** the fields, the `filemode` values (array vs string, `DIRECTORY`), the `filesize` type, and whether a listing ever carries `filecontent`.

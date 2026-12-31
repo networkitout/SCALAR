@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from scalar import __version__
-from scalar.detect.findings import Finding
+from scalar.detect.findings import Finding, ack_id
 from scalar.detect.severity import Severity
 
 _ECS_SEVERITY = {Severity.INFO: 1, Severity.LOW: 25, Severity.MEDIUM: 50, Severity.HIGH: 75,
@@ -114,7 +114,7 @@ def email_body(f: Finding) -> str:
         lines += ["", "Evidence:", json.dumps(rest, indent=2, default=str)]
     if f.references:
         lines += ["", "References:", *f.references]
-    lines += ["", "Acknowledge with: scalar findings ack " + f.dedup_key]
+    lines += ["", "Acknowledge with: scalar findings ack " + ack_id(f.dedup_key)]
     return "\n".join(lines)
 
 

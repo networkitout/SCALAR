@@ -12,7 +12,7 @@ from scalar.config import Config
 from scalar.detect.findings import Finding
 from scalar.detect.severity import Severity
 from scalar.store.database import Database
-from scalar.store.snapshots import FileSnapshotStore
+from scalar.store.snapshots import FileSnapshotStore, approve_config
 from scalar.web.app import COOKIE, create_app
 from scalar.web.auth import (
     AuthenticationError,
@@ -463,6 +463,48 @@ def test_configuration_redaction_and_destination_secrets(web) -> None:  # type: 
     assert "super-secret-password" not in response.text
     assert "private-token" not in client.get("/api/delivery").text
     assert client.get("/api/configurations/unknown").status_code == 404
+
+
+def test_findings_show_and_filter_acknowledgements(web) -> None:  # type: ignore[no-untyped-def]
+    client, _cfg, database = web
+    now = datetime.now(UTC)
+    for key in ("seen", "open"):
+        database.save_finding(Finding(key, "test-rule", key, Severity.HIGH, "health", "gateway",
+                                      key, now), [], now)
+    database.acknowledge("seen", "alice@web", "planned", now)
+    sign_in(client)
+    records = client.get("/api/records/findings").json()
+    items = {item["title"]: item for item in records["items"]}
+    assert records["total"] == 2 and items["open"]["acknowledged"] is None
+    assert items["seen"]["acknowledged"]["by"] == "alice@web"
+    assert len(items["seen"]["ack_id"]) == 16 and items["seen"]["id"] != items["seen"]["ack_id"]
+    records = client.get("/api/records/findings?unacknowledged=true").json()
+    assert records["total"] == 1 and records["items"][0]["title"] == "open"
+    assert client.get("/api/records/events?unacknowledged=true").json()["total"] == 0
+
+
+def test_configurations_include_the_review(web) -> None:  # type: ignore[no-untyped-def]
+    client, cfg, _database = web
+    store = FileSnapshotStore(cfg.paths.state_dir / "configs")
+    first, _ = store.put("gateway", "running", "set ns hostName a\n")
+    sign_in(client)
+    assert client.get("/api/configurations/gateway").json()["review"] is None
+    approve_config(store, "gateway", first.sha256, "alice@web")
+    store.put("gateway", "running", "set ns hostName b\n")
+    review = client.get("/api/configurations/gateway").json()["review"]
+    assert review["sha256"] == first.sha256 and review["changes_since"] == 1
+    assert "review" not in client.get("/api/configurations/gateway?kind=saved").json()
+
+
+def test_viewers_cannot_acknowledge_or_approve(web) -> None:  # type: ignore[no-untyped-def]
+    client, cfg, _database = web
+    update_user(cfg.paths.state_dir / "web-users.json", "viewer", password=PASSWORD,
+                role="viewer", create_only=True)
+    csrf = client.post("/api/login", json={"username": "viewer", "password": PASSWORD}).json()["csrf"]
+    for action in ("finding.ack", "config.approve"):
+        response = client.post("/api/admin/action", json={"action": action, "parameters": {}},
+                               headers={"x-csrf-token": csrf})
+        assert response.status_code == 403, response.text
 
 
 def test_configuration_unified_diff_and_selected_baseline(web) -> None:  # type: ignore[no-untyped-def]

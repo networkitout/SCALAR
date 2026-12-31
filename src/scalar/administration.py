@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 import ssl
-import tempfile
 import time
 import uuid
 from collections import deque
@@ -47,11 +46,10 @@ from scalar.redact import registry
 from scalar.rsyslog import nftables_conf, rsyslog_conf
 from scalar.runtime import Runtime
 from scalar.secrets.base import Credential, CredentialError
-from scalar.secrets.escrow import make_backup, restore_backup
 from scalar.secrets.vault import atomic_write
 from scalar.store.archive import RawArchive
 from scalar.store.database import Database
-from scalar.store.snapshots import FileSnapshotStore
+from scalar.store.snapshots import FileSnapshotStore, approve_config
 from scalar.transport.nitro import AuthRejected, NitroError, PermissionDenied
 from scalar.transport.tls import PinMismatch, fetch_peer_cert
 from scalar.web.auth import AuthenticationError, Role, load_accounts, update_user
@@ -108,8 +106,6 @@ ADMIN_ACTIONS = frozenset(
         "credentials.test",
         "audit.list",
         "vault.status",
-        "vault.backup",
-        "vault.restore",
         "monitor.pause",
         "monitor.resume",
         "database.initialize",
@@ -143,6 +139,8 @@ OPERATOR_ACTIONS = frozenset(
         "hunts.list",
         "hunts.get",
         "notifications.test",
+        "finding.ack",
+        "config.approve",
     }
 )
 SELF_ACTIONS = frozenset({"account.password"})
@@ -207,20 +205,21 @@ class DeviceOperation(Parameters):
     device: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 
 
+class ConfigApproval(DeviceOperation):
+    snapshot: str = Field(pattern=r"^[a-f0-9]{64}$")
+    note: str = Field(default="", max_length=1000)
+
+
+class FindingAcknowledgement(Parameters):
+    finding: str = Field(pattern=r"^[a-f0-9]{16}$")
+    note: str = Field(default="", max_length=1000)
+
+
 class ArchiveOperation(DeviceOperation):
     days: int = Field(default=7, ge=1, le=3650)
     query: str = Field(default="", max_length=200)
     limit: int = Field(default=100, ge=1, le=1000)
     expected_head: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
-
-
-class BackupOperation(Parameters):
-    passphrase: SecretStr = Field(min_length=16, max_length=256)
-
-
-class RestoreOperation(BackupOperation):
-    backup: str = Field(max_length=3 * 1024 * 1024)
-    confirmation: Literal["RESTORE"]
 
 
 class SnippetsOperation(DeviceOperation):
@@ -336,7 +335,8 @@ class Administration:
                request_id: str = "", duration_ms: float | None = None,
                error: ControlError | None = None, error_type: str | None = None) -> None:
         self.audit_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        target = request.parameters.get("name", request.parameters.get("device"))
+        target = next((request.parameters[key] for key in ("name", "device", "finding")
+                       if key in request.parameters), None)
         document = {
             "at": datetime.now(UTC).isoformat(),
             "actor": request.actor,
@@ -735,6 +735,30 @@ class Administration:
                 return await asyncio.to_thread(self.database.hunt, parameters.id)
             except KeyError:
                 raise ControlError("Hunt run not found or expired by retention", 404) from None
+        if action == "finding.ack":
+            parameters = FindingAcknowledgement.model_validate(values)
+            try:
+                document, count = await asyncio.to_thread(
+                    self.database.acknowledge, parameters.finding, f"{request.actor}@web",
+                    parameters.note or None)
+            except KeyError:
+                raise ControlError("Finding not found or expired by retention", 404) from None
+            return {"acknowledged": count, "rule_id": document["rule_id"]}
+        if action == "config.approve":
+            parameters = ConfigApproval.model_validate(values)
+            try:
+                self.rt.cfg.device(parameters.device)
+            except KeyError:
+                raise ControlError("Device is not in the applied inventory", 409) from None
+            try:
+                review = await asyncio.to_thread(
+                    approve_config,
+                    FileSnapshotStore(self.rt.cfg.paths.state_dir / "configs"),
+                    parameters.device, parameters.snapshot, f"{request.actor}@web",
+                    registry.scrub(parameters.note) if parameters.note else None)
+            except ValueError as exc:
+                raise ControlError(str(exc), 404) from None
+            return {"approved": review.sha256, "changes_since": review.changes_since}
         if action == "tools.diff":
             parameters = DiffOperation.model_validate(values)
             diff = await asyncio.to_thread(
@@ -778,26 +802,6 @@ class Administration:
                 raise ControlError("No notification channels are configured", 409)
             await asyncio.to_thread(self.database.save_finding, finding, targets)
             return {"queued": targets}
-        if action == "vault.backup":
-            parameters = BackupOperation.model_validate(values)
-            passphrase = parameters.passphrase.get_secret_value()
-            registry.register(passphrase)
-            payload = await asyncio.to_thread(
-                make_backup, self.rt.provider.vault, self.rt.provider.key, passphrase
-            )
-            return {
-                "filename": "scalar-vault-backup.json",
-                "content_base64": base64.b64encode(payload).decode(),
-            }
-        if action == "vault.restore":
-            parameters = RestoreOperation.model_validate(values)
-            if "monitor.pause" not in self.callbacks:
-                raise ControlError(
-                    "Restore requires the running daemon's maintenance controls", 409
-                )
-            await self.callbacks["monitor.pause"]()
-            await asyncio.to_thread(self._restore, parameters)
-            return {"restored": True, "monitoring": "paused", "host_key_preserved": True}
         raise ControlError("Operation is unavailable in this daemon", 501)
 
     def _targets(self, finding: Finding) -> list[str]:
@@ -899,21 +903,6 @@ class Administration:
                 "running_bytes": len(running),
                 "saved_bytes": len(saved),
             }
-
-    def _restore(self, parameters: RestoreOperation) -> None:
-        passphrase = parameters.passphrase.get_secret_value()
-        registry.register(passphrase)
-        raw = base64.b64decode(parameters.backup, validate=True)
-        with tempfile.TemporaryDirectory(dir=self.rt.cfg.paths.state_dir) as directory:
-            imported, _key = restore_backup(raw, passphrase, Path(directory) / "vault")
-            required = [ref[6:] for ref in self._credential_users() if ref.startswith("local:")]
-            missing = [name for name in required if name not in imported]
-            if missing:
-                raise ControlError(
-                    "Backup is missing referenced credentials: " + ", ".join(missing), 409
-                )
-            restored = imported.rekey(self.rt.provider.key)
-            atomic_write(self.rt.cfg.paths.vault, restored.to_bytes(), backup=True)
 
     @property
     def hunt_rules(self) -> HuntRuleStore:

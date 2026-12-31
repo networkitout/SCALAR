@@ -241,6 +241,7 @@ dialog::backdrop { background: var(--scrim); }
 .forensic-section-title svg { width: 16px; height: 16px; }
 .forensic-section-title h3 { margin: 0; color: var(--text-primary); }
 .forensic-copy, .forensic-section > p { color: var(--text-primary); line-height: 1.55; font-size: 12px; }
+.review-state .secondary-button { margin-top: 10px; }
 .forensic-missing { color: var(--text-tertiary) !important; }
 .forensic-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .forensic-chip { display: inline-flex; align-items: center; min-height: 24px; padding: 3px 8px; border: 1px solid var(--border-emphasis); border-radius: var(--radius-sm); background: var(--bg-page); color: var(--text-primary); font-size: 11px; overflow-wrap: anywhere; }

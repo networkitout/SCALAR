@@ -8,6 +8,7 @@ from sqlalchemy import create_engine
 from typer.testing import CliRunner
 
 from scalar.cli import main as cli
+from scalar.notify.formats import email_body
 from scalar.secrets.vault import Vault, generate_key
 from scalar.store.database import Database
 
@@ -264,6 +265,33 @@ def test_database_init_and_notification_queue(cfg_path: Path, monkeypatch: pytes
     assert json.loads(result.output)[0]["rule_id"] == "notification-test"
 
 
+def test_findings_ack_with_the_command_from_the_email(cfg_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = create_engine(f"sqlite:///{cfg_path.parent / 'index.db'}")
+    monkeypatch.setattr(cli, "_database", lambda cfg: Database(engine))
+    monkeypatch.setattr(cli, "_actor", lambda: "alice@host")
+    base = ["--config", str(cfg_path)]
+    Database(engine).initialize()
+    assert runner.invoke(cli.app, [*base, "notify", "test"]).exit_code == 0
+    body = email_body(Database(engine).pending()[0].finding)
+    command = body.splitlines()[-1].removeprefix("Acknowledge with: scalar ").split()
+
+    result = runner.invoke(cli.app, [*base, *command, "--note", "expected"])
+    assert result.exit_code == 0, result.output
+    assert "Acknowledged 1 finding(s) of notification-test on fleet" in result.output
+    # listing options still work now that `findings` is a command group
+    result = runner.invoke(cli.app, [*base, "findings", "--days", "1", "--json"])
+    ack = json.loads(result.output)[0]["acknowledged"]
+    assert ack["by"] == "alice@host" and ack["note"] == "expected"
+    result = runner.invoke(cli.app, [*base, "findings"])
+    assert "[acknowledged by alice@host]" in result.output and command[-1] in result.output
+    result = runner.invoke(cli.app, [*base, "findings", "--unacked", "--json"])
+    assert json.loads(result.output) == []
+
+    result = runner.invoke(cli.app, [*base, "findings", "ack", "0" * 16])
+    assert result.exit_code == 1 and "no stored finding" in result.output
+
+
 def test_status_reports_stale_daemon(cfg_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     document = yaml.safe_load(cfg_path.read_text())
     document["paths"]["state_dir"] = str(cfg_path.parent)
@@ -299,6 +327,44 @@ def test_status_text_shows_missing_log_sources_and_exposure(cfg_path: Path,
     assert result.exit_code == 0, result.output
     assert "log sources never received: shell (bash.log/sh.log)" in result.output
     assert "exposure: unknown" in result.output and "CVE-2025-5777" in result.output
+
+
+def test_config_approve_needs_the_reviewed_snapshot_and_shows_in_status(
+        cfg_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scalar.store.snapshots import FileSnapshotStore
+
+    document = yaml.safe_load(cfg_path.read_text())
+    document["paths"]["state_dir"] = str(cfg_path.parent)
+    cfg_path.write_text(yaml.safe_dump(document))
+    database = Database(create_engine(f"sqlite:///{cfg_path.parent / 'index.db'}"))
+    database.initialize()
+    monkeypatch.setattr(cli, "_database", lambda cfg: database)
+    monkeypatch.setattr(cli, "_actor", lambda: "alice@host")
+    monkeypatch.setattr(cli, "_chown_service", lambda path, user: None)
+    (cfg_path.parent / "status.json").write_text(json.dumps({
+        "state": "healthy", "updated_at": datetime.now(UTC).isoformat(), "warnings": [],
+        "devices": {"ns-gw-01": {"nitro": {"last_ok": None, "failures": 0},
+                                 "syslog": {"last_received": None, "lines": 0}}}}))
+    base = ["--config", str(cfg_path)]
+    approve = [*base, "config", "approve", "ns-gw-01"]
+    assert "configuration:" not in runner.invoke(cli.app, [*base, "status"]).output
+
+    store = FileSnapshotStore(cfg_path.parent / "configs")
+    first, _ = store.put("ns-gw-01", "running", "one", {"norm": "n1"})
+    assert "configuration: never approved" in runner.invoke(cli.app, [*base, "status"]).output
+    assert runner.invoke(cli.app, [*approve, "abc"]).exit_code == 1  # too short to be a review
+    assert runner.invoke(cli.app, [*approve, "0" * 12]).exit_code == 1
+    result = runner.invoke(cli.app, [*approve, first.sha256[:12], "--note", "CHG-1"])
+    assert result.exit_code == 0 and "warning" not in result.output, result.output
+    status = runner.invoke(cli.app, [*base, "status"]).output
+    assert "by alice@host" in status and "since" not in status
+
+    store.put("ns-gw-01", "running", "two", {"norm": "n2"})
+    assert "1 change(s) since" in runner.invoke(cli.app, [*base, "status"]).output
+    result = runner.invoke(cli.app, [*approve, first.sha256[:12]])
+    assert result.exit_code == 0 and "changed 1 time(s) since" in result.output
+    store.put("ns-gw-01", "running", "# new comment\none", {"norm": "n1"})  # reverted
+    assert "since" not in runner.invoke(cli.app, [*base, "status"]).output
 
 
 def test_archive_cli_search_and_verify(cfg_path: Path) -> None:

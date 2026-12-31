@@ -69,7 +69,6 @@ class ConfigDiff:
             return "no suspicious configuration shifts detected"
 
         parts: list[str] = []
-        seen_examples: set[str] = set()
         for title, rule_ids in _CATEGORY_RULES:
             matches = [c for c in self.changes if set(c.rule_ids) & rule_ids]
             if not matches:
@@ -78,9 +77,8 @@ class ConfigDiff:
             for change in matches:
                 label = (change.name or change.object
                          or (change.after or change.before or "config change"))
-                if label not in seen_examples:
+                if label not in examples:
                     examples.append(label)
-                    seen_examples.add(label)
                 if len(examples) >= 3:
                     break
             parts.append(f"{title}: {', '.join(examples)}")

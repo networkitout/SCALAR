@@ -222,6 +222,37 @@ def _is_externally_routable(address: ipaddress.IPv4Address | ipaddress.IPv6Addre
     )
 
 
+def _is_read_only_spec(spec: str, depth: int = 0) -> bool:
+    """Whether every alternative of a cmdPolicy regex starts with ``^show``, ``^stat`` or
+    ``^man`` (as in the appliance's own read-only policy), so its wildcards cannot reach a
+    changing command. Anything this cannot follow (character classes,
+    escaped metacharacters, deep nesting) counts as not read-only. The regex is never executed:
+    it comes from the appliance and could be built to hang the monitor."""
+    if depth > 10 or re.search(r"\[|\\[|()\[\]]", spec):
+        return False
+    branches, level, start, first_close = [], 0, 0, None
+    for i, char in enumerate(spec):
+        if char == "(":
+            level += 1
+        elif char == ")":
+            level -= 1
+            if level == 0 and first_close is None:
+                first_close = i
+        elif char == "|" and level == 0:
+            branches.append(spec[start:i])
+            start = i + 1
+        if level < 0:
+            return False
+    if level:
+        return False
+    if branches:
+        return all(_is_read_only_spec(branch, depth + 1)
+                   for branch in (*branches, spec[start:]))
+    if spec.startswith("(") and first_close == len(spec) - 1:
+        return _is_read_only_spec(spec[1:-1].removeprefix("?:"), depth + 1)
+    return re.match(r"\^(?:show|stat|man)(?:\\{1,2}[sb]|[ .])", spec, re.IGNORECASE) is not None
+
+
 def _inspect_command(command: Command, device: str | None) -> list[ForensicCheck]:
     checks: list[ForensicCheck] = []
     identity = _identity(command)
@@ -288,7 +319,8 @@ def _inspect_command(command: Command, device: str | None) -> list[ForensicCheck
         expression = " ".join(command.positional)
         if re.search(r"\ballow\b", expression, re.IGNORECASE) and re.search(
             r"(?:\.\*|\^\.\*\$|true)", expression, re.IGNORECASE
-        ):
+        ) and not (len(command.positional) == 2
+                   and _is_read_only_spec(command.positional[1].strip('"'))):
             checks.append(_make_check(
                 rule_id="unrestricted-command-policy",
                 severity=Severity.CRITICAL,
@@ -696,6 +728,40 @@ def _delta_checks(
             mitre=("T1562.001",),
         ))
     return checks
+
+
+def _inventory_category(command: Command) -> str | None:
+    obj = command.object
+    if obj in {"system user", "system group", "system global"}:
+        return "administrators"
+    if obj == "system cmdpolicy":
+        return "command_policies"
+    if obj.startswith("authentication ") and obj.endswith(("action", "idpprofile")):
+        return "authentication_servers"
+    if obj in {"audit syslogaction", "audit nslogaction", "audit syslogparams",
+               "audit nslogparams"}:
+        return "log_destinations"
+    if obj in {"rewrite action", "responder action"}:
+        return "page_actions"
+    if obj.startswith("ns extension"):
+        return "extensions"
+    if (obj == "ns config" and command.option("IPAddress")) or (obj in {"ns ip", "ns ip6"} and (
+            (_first_value(command, "type") or "").upper() == "NSIP"
+            or _is_enabled(_first_value(command, "mgmtAccess")))):
+        return "management_addresses"
+    return None
+
+
+def config_inventory(text: str) -> dict[str, tuple[str, ...]]:
+    """The redacted lines an administrator should recognize before trusting a configuration:
+    who can administer it, how they authenticate, where logs go and what alters pages."""
+    result: dict[str, list[str]] = {}
+    for command in parse_many(config_lines(text)):
+        category = _inventory_category(command)
+        line = _safe_evidence(command.raw) if category else None
+        if category and line:
+            result.setdefault(category, []).append(line)
+    return {category: tuple(lines) for category, lines in sorted(result.items())}
 
 
 def analyze_config(

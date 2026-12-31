@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import enum
+import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -38,6 +39,12 @@ class Finding:
     cve: tuple[str, ...] = ()
     mitre: tuple[str, ...] = ()
     references: tuple[str, ...] = ()
+
+
+def ack_id(dedup_key: str) -> str:
+    """Shell-safe id for ``scalar findings ack``. Dedup keys contain ``|`` and can carry
+    log-derived text, so they must never be printed as part of a command to paste."""
+    return hashlib.sha256(dedup_key.encode("utf-8", "backslashreplace")).hexdigest()[:16]
 
 
 def finding_document(finding: Finding) -> dict[str, Any]:
@@ -207,6 +214,53 @@ def from_forensic_report(report: ConfigForensicReport,
                         *, observed_at: datetime | None = None) -> list[Finding]:
     return [from_forensic_check(check, device=report.device, observed_at=observed_at)
             for check in report.checks]
+
+
+BASELINE_LINES = 50  # inventory lines and checks listed per baseline finding
+
+
+def from_config_baseline(device: str, checks: Iterable[ForensicCheck],
+                         inventory: Mapping[str, Sequence[str]], *, snapshot_sha: str,
+                         observed_at: datetime | None = None) -> Finding:
+    """One finding per device for a configuration accepted without a predecessor to compare
+    with. It carries the forensic checks' results and is as severe as the worst of them."""
+    ordered = sorted({check.dedup_key: check for check in checks}.values(),
+                     key=lambda check: (-check.severity, check.id))
+    snapshot = snapshot_sha[:12]
+    counts = {name: len(lines) for name, lines in inventory.items()}
+    suspicious = (f"{len(ordered)} item(s) need attention: "
+                  + ", ".join(dict.fromkeys(check.id for check in ordered))
+                  if ordered else "the forensic checks matched nothing")
+    return Finding(
+        dedup_key=f"config-baseline-recorded|{device}|{snapshot}",
+        rule_id="config-baseline-recorded",
+        title="Configuration baseline recorded; review the inventory",
+        severity=max([Severity.MEDIUM, *(check.severity for check in ordered)]),
+        category="config_change",
+        device=device,
+        summary=(f"{device}: configuration {snapshot} is now the baseline for change alerts. It "
+                 f"is not assumed clean: {suspicious}"),
+        observed_at=observed_at or datetime.now(UTC),
+        evidence={
+            "snapshot": snapshot,
+            "checks_total": len(ordered),
+            "checks": [{"id": check.id, "severity": str(check.severity),
+                        "summary": check.summary, "evidence": list(check.evidence),
+                        "remediation": check.remediation}
+                       for check in ordered[:BASELINE_LINES]],
+            "inventory_counts": counts,
+            "inventory": {name: list(lines[:BASELINE_LINES])
+                          for name, lines in inventory.items()},
+            "why_it_matters": "Change alerts only report differences from this configuration. "
+                              "Anything an attacker added before monitoring started is part of "
+                              "it and will not be reported again.",
+            "remediation": "Confirm that every listed account, policy, server, log destination "
+                           "and page action is expected, then record the review with: "
+                           f"scalar config approve {device} {snapshot}",
+        },
+        cve=tuple(sorted({cve for check in ordered for cve in check.cves})),
+        mitre=tuple(sorted({technique for check in ordered for technique in check.mitre})),
+    )
 
 
 def _report_context(report: ExposureReport) -> dict[str, Any]:

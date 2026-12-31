@@ -272,6 +272,7 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
         query: Annotated[str, Query(max_length=200)] = "",
         offset: Annotated[int, Query(ge=0, le=100000)] = 0,
         limit: Annotated[int, Query(ge=1, le=100)] = 25,
+        unacknowledged: bool = False,
     ) -> dict[str, Any]:
         try:
             return data.search(
@@ -283,6 +284,7 @@ def create_app(cfg: Config, database: Database | None = None, *, demo: bool = Fa
                 query=query,
                 offset=offset,
                 limit=limit,
+                unacknowledged=unacknowledged,
             )
         except KeyError:
             raise HTTPException(404, "Device not found") from None

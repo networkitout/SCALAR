@@ -15,12 +15,14 @@ from typing import Any
 from sqlalchemy import (
     JSON,
     Column,
+    ColumnElement,
     DateTime,
     ForeignKey,
     Index,
     Integer,
     MetaData,
     String,
+    Subquery,
     Table,
     Text,
     and_,
@@ -42,6 +44,7 @@ from sqlalchemy.engine import URL, Connection, Engine, make_url
 from scalar.detect.findings import (
     AuditTrail,
     Finding,
+    ack_id,
     finding_document,
     finding_from_document,
 )
@@ -96,6 +99,16 @@ outbox = Table(
     Column("attempts", Integer, nullable=False, default=0),
     Column("delivered_at", DateTime(timezone=True)),
     Column("error", Text),
+)
+# Append-only. The newest row of a dedup_key covers its findings stored up to acknowledged_at;
+# a later recurrence is unacknowledged again.
+finding_acks = Table(
+    "finding_acks", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("dedup_key", Text, nullable=False, index=True),
+    Column("acknowledged_at", DateTime(timezone=True), nullable=False),
+    Column("actor", Text, nullable=False),
+    Column("note", Text),
 )
 hunt_runs = Table(
     "hunt_runs", metadata,
@@ -153,6 +166,26 @@ class IndexedEvent:
         if self.identity is None:
             value = f"{self.event.device}\0{self.event.source}\0{self.event.raw}".encode()
             object.__setattr__(self, "identity", hashlib.sha256(value).hexdigest())
+
+
+def latest_acks() -> Subquery:
+    """The newest acknowledgement per dedup key; join on ack_covers()."""
+    newest = (select(func.max(finding_acks.c.id).label("id"))
+              .group_by(finding_acks.c.dedup_key).subquery())
+    return select(finding_acks).join(newest, newest.c.id == finding_acks.c.id).subquery()
+
+
+def ack_covers(latest: Subquery) -> ColumnElement[bool]:
+    return and_(latest.c.dedup_key == findings.c.dedup_key,
+                latest.c.acknowledged_at >= findings.c.stored_at)
+
+
+def with_ack(document: dict[str, Any], acknowledged_at: datetime | None, actor: str | None,
+             note: str | None) -> dict[str, Any]:
+    at = _aware(acknowledged_at)
+    return {**document, "ack_id": ack_id(document["dedup_key"]),
+            "acknowledged": {"at": at.isoformat(), "by": actor, "note": note}
+            if at is not None else None}
 
 
 def _client_ip(event: LogEvent) -> str | None:
@@ -247,6 +280,10 @@ class Database:
     def ensure_trace_tables(self) -> None:
         """Create the traffic-trace tables when missing (additive; schema version unchanged)."""
         metadata.create_all(self.engine, tables=[trace_objects, trace_progress])
+
+    def ensure_ack_table(self) -> None:
+        """Create the acknowledgement table when missing (additive; schema version unchanged)."""
+        metadata.create_all(self.engine, tables=[finding_acks])
 
     def check(self) -> None:
         with self.engine.connect() as connection:
@@ -489,6 +526,46 @@ class Database:
         with self.engine.connect() as connection:
             return list(connection.scalars(query))
 
+    def triage_findings(
+        self, since: datetime, min_severity: Severity = Severity.INFO, *,
+        unacknowledged: bool = False, limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        """recent_findings plus each finding's ``ack_id`` and ``acknowledged`` (None: open)."""
+        latest = latest_acks()
+        query = (
+            select(findings.c.document, latest.c.acknowledged_at, latest.c.actor, latest.c.note)
+            .select_from(findings.outerjoin(latest, ack_covers(latest)))
+            .where(findings.c.observed_at >= since, findings.c.severity >= int(min_severity))
+            .order_by(findings.c.observed_at.desc())
+            .limit(limit)
+        )
+        if unacknowledged:
+            query = query.where(latest.c.id.is_(None))
+        with self.engine.connect() as connection:
+            return [with_ack(*row) for row in connection.execute(query)]
+
+    def acknowledge(self, identifier: str, actor: str, note: str | None = None,
+                    now: datetime | None = None) -> tuple[dict[str, Any], int]:
+        """Record that ``actor`` reviewed the findings of one dedup key, given as its ack_id or
+        in full. Detection and delivery are unaffected. Returns the newest finding's document
+        and how many findings the acknowledgement covers; KeyError when nothing matches."""
+        at = now or datetime.now(UTC)
+        with self.engine.begin() as connection:
+            key = next((key for key in connection.scalars(select(findings.c.dedup_key).distinct())
+                        if identifier in (key, ack_id(key))), None)
+            if key is None:
+                raise KeyError("no stored finding has this id")
+            covered = (findings.c.dedup_key == key, findings.c.stored_at <= at)
+            count = connection.scalar(select(func.count()).select_from(findings).where(*covered))
+            document = connection.scalar(select(findings.c.document).where(*covered)
+                                         .order_by(findings.c.observed_at.desc()).limit(1))
+            if document is None:
+                raise KeyError("no stored finding has this id")
+            connection.execute(insert(finding_acks).values(
+                dedup_key=key, acknowledged_at=at, actor=actor,
+                note=registry.scrub(note) if note else None))
+        return document, int(count or 0)
+
     def start_hunt(self, actor: str, device: str, source: str, context: dict[str, Any],
                    now: datetime | None = None) -> str:
         at = now or datetime.now(UTC)
@@ -639,6 +716,8 @@ class Database:
         with self.engine.begin() as connection:
             connection.execute(delete(hunt_runs).where(
                 hunt_runs.c.started_at < at - timedelta(days=findings_days)))
+            connection.execute(delete(finding_acks).where(
+                finding_acks.c.acknowledged_at < at - timedelta(days=findings_days)))
             connection.execute(
                 delete(events).where(events.c.received_at < at - timedelta(days=events_days))
             )

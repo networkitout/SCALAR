@@ -1353,6 +1353,7 @@ class Service:
         _ = self.rt.provider.vault
         await asyncio.to_thread(self.db.check)
         await asyncio.to_thread(self.db.ensure_trace_tables)
+        await asyncio.to_thread(self.db.ensure_ack_table)
 
     async def run(self) -> None:
         with instance_lock(self.cfg.paths.state_dir / "daemon.lock"):

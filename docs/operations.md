@@ -130,6 +130,15 @@ be activated with `sudo systemctl restart scalar scalar-web`.
   redirected gets the finding
   immediately through its old settings, before the change is applied, and never at its new
   destination. The finding names the changed settings, not their values.
+- **Configuration baseline.** The first poll of a device has nothing to compare with, so it
+  raises one `config-baseline-recorded` finding: the forensic checks' results plus an inventory
+  of administrators, command policies, authentication servers, log destinations, page-altering
+  actions, extensions and management addresses. It is MEDIUM, or as severe as the worst check.
+  Devices monitored before this check existed get it once, for their current configuration.
+  Compare the inventory with what you expect, then record the review with
+  `sudo -u scalar scalar config approve <device> <snapshot>`. `status` shows "never approved"
+  until then, and afterwards how often the running configuration changed since. Approval is a
+  record only: it does not mute alerts or affect `healthy`.
 - **Config-change attribution.** Changes are attributed from the ns.log management audit trail
   (CLI/GUI/API `CMD_EXECUTED`). Suppose ns.log lines have arrived from the device since the
   monitor started, but none in the last two minutes, or ingestion is failing. Running and saved
@@ -449,10 +458,16 @@ while either saved or active configuration references an entry, including SMTP a
 Credential tests share the daemon's lockout guard. Verify a TLS fingerprint independently
 before confirming a pin inspection result, then apply the saved settings.
 
-**Vault restore:** upload only a trusted encrypted SCALAR backup. Restore pauses collection,
-verifies entries, and re-encrypts under the existing host key; it does not replace the
-systemd-sealed master key. A `.bak` copy is retained. Review/test credentials and resume
-explicitly. Initial bootstrap and master-key rekey remain host-level maintenance tasks.
+**Vault backup and restore** run on the server only (`scalar vault backup|restore`), never from
+the dashboard: a backup contains every stored password, readable with a passphrase the person
+who takes it chooses. To restore on a server that already has a vault, move the old one away:
+
+```bash
+sudo systemctl stop scalar
+sudo mv /var/lib/scalar/vault /var/lib/scalar/vault.old
+sudo scalar vault restore /root/vault.bak
+sudo systemctl start scalar      # then test the credentials and delete vault.old
+```
 
 **Pause:** scheduled config/exposure/syslog/HA work pauses. Administration, status reporting,
 retention housekeeping and queued delivery remain up. In-flight work may finish; direct

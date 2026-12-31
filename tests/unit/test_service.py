@@ -852,10 +852,9 @@ async def test_unavailable_audit_feed_escalation_survives_outage_and_restart(set
     def down(*args, **kwargs):  # type: ignore[no-untyped-def]
         raise _db_down()
 
-    monkeypatch.setattr(svc.db, "save_finding", down)
-
     def mutate(i: int) -> None:
-        if i == 2:
+        if i == 2:  # after the baseline tick
+            monkeypatch.setattr(svc.db, "save_finding", down)
             fake.running = BASE + "add server web1 10.0.0.5\n"
             fake.lastconfigchangedtime = "later"
 

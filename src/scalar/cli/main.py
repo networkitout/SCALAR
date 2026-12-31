@@ -71,7 +71,7 @@ from scalar.secrets.systemd_creds import seal_key, unseal_key
 from scalar.secrets.vault import Vault, atomic_write, generate_key
 from scalar.store.archive import RawArchive
 from scalar.store.database import Database
-from scalar.store.snapshots import FileSnapshotStore
+from scalar.store.snapshots import FileSnapshotStore, approve_config, config_review
 from scalar.transport.nitro import NitroError
 from scalar.transport.tls import fetch_peer_cert
 
@@ -84,6 +84,7 @@ device_app = typer.Typer(no_args_is_help=True, help="Device pinning and connecti
 rules_app = typer.Typer(no_args_is_help=True, help="Detection rules.")
 db_app = typer.Typer(no_args_is_help=True, help="PostgreSQL schema management.")
 notify_app = typer.Typer(no_args_is_help=True, help="Notification delivery checks.")
+findings_app = typer.Typer(invoke_without_command=True)
 archive_app = typer.Typer(no_args_is_help=True, help="Raw archive integrity.")
 web_app = typer.Typer(no_args_is_help=True, help="Browser dashboard and local web accounts.")
 app.add_typer(config_app, name="config")
@@ -93,6 +94,7 @@ app.add_typer(device_app, name="device")
 app.add_typer(rules_app, name="rules")
 app.add_typer(db_app, name="db")
 app.add_typer(notify_app, name="notify")
+app.add_typer(findings_app, name="findings")
 app.add_typer(archive_app, name="archive")
 app.add_typer(web_app, name="web")
 
@@ -997,6 +999,10 @@ def status(as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
         typer.echo(f"Service: {doc['state']}")
         for warning in doc.get("warnings", []):
             typer.echo(f"Warning: {warning}")
+        pending = doc["database"].get("pending_notifications")
+        if pending:
+            typer.echo(f"Warning: {pending} notification(s) not delivered yet; not healthy until "
+                       "every sink has accepted them")
         for name, health in doc.get("devices", {}).items():
             nitro = health["nitro"]
             feed = health["syslog"]
@@ -1005,6 +1011,9 @@ def status(as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
                        f"lines={feed['lines']}")
             if feed.get("missing_sources"):
                 typer.echo(f"  log sources never received: {', '.join(feed['missing_sources'])}")
+            review = _review_text(cfg, name)
+            if review:
+                typer.echo(f"  configuration: {review}")
             posture = (health.get("exposure") or {}).get("posture")
             if posture:
                 attention = posture.get("needs_attention") or []
@@ -1109,19 +1118,24 @@ def daemon(verbose: Annotated[bool, typer.Option("--verbose", "-v")] = False) ->
     run_service(_runtime())
 
 
-@app.command("findings")
+@findings_app.callback()
 def findings_list(
+    ctx: typer.Context,
     days: Annotated[int, typer.Option(help="Look back this many days")] = 7,
     min_severity: Annotated[str, typer.Option(help="info|low|medium|high|critical")] = "low",
+    unacked: Annotated[bool, typer.Option("--unacked", help="Hide acknowledged findings")] = False,
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
-    """List recent findings recorded by the service."""
+    """List recent findings recorded by the service, or acknowledge one."""
+    if ctx.invoked_subcommand is not None:
+        return
     cfg = _cfg()
     floor = Severity.parse(min_severity)
     since = datetime.now(UTC) - timedelta(days=days)
     database = _database(cfg)
     try:
-        docs = database.recent_findings(since, floor)
+        database.ensure_ack_table()
+        docs = database.triage_findings(since, floor, unacknowledged=unacked)
     except SQLAlchemyError as exc:
         _fail(f"cannot read findings: {type(exc).__name__}; run as the scalar database user")
     finally:
@@ -1130,9 +1144,31 @@ def findings_list(
         typer.echo(json.dumps(docs, indent=2))
         return
     for d in docs:
+        ack = d["acknowledged"]
         typer.echo(f"{d['observed_at'][:19]}  {d['severity']:<8} {d.get('device') or '-':<14} "
-                   f"{d['rule_id']}: {d['summary']}")
+                   f"{d['ack_id']}  {d['rule_id']}: {d['summary']}"
+                   + (f" [acknowledged by {ack['by']}]" if ack else ""))
     typer.echo(f"\n{len(docs)} finding(s) in the last {days} day(s)", err=True)
+
+
+@findings_app.command("ack")
+def findings_ack(
+    finding: Annotated[str, typer.Argument(help="Id from the notification or `scalar findings`")],
+    note: Annotated[str | None, typer.Option(help="What you concluded")] = None,
+) -> None:
+    """Record that you reviewed a finding. Alerts are not muted; a recurrence is open again."""
+    database = _database(_cfg())
+    try:
+        database.ensure_ack_table()
+        doc, count = database.acknowledge(finding, _actor(), note)
+    except KeyError:
+        _fail(f"no stored finding has the id {finding!r}; list ids with `scalar findings`")
+    except SQLAlchemyError as exc:
+        _fail(f"cannot acknowledge: {type(exc).__name__}; run as the scalar database user")
+    finally:
+        database.close()
+    typer.echo(f"Acknowledged {count} finding(s) of {doc['rule_id']} on "
+               f"{doc.get('device') or 'fleet'}: {doc['summary']}")
 
 
 @config_app.command("history")
@@ -1156,6 +1192,48 @@ def config_history(device: str,
     old = config_lines(store.content(hist[show - 1].sha256))
     new = config_lines(store.content(hist[show].sha256))
     typer.echo(diff_lines(old, new, load_risk_rules()).render())
+
+
+@config_app.command("approve")
+def config_approve(
+    device: str,
+    snapshot: Annotated[str, typer.Argument(help="Id from `scalar config history` or the "
+                                                 "config-baseline-recorded finding")],
+    note: Annotated[str | None, typer.Option(help="What you checked")] = None,
+) -> None:
+    """Record that you reviewed a running config. Alerts are not muted; `status` shows it."""
+    cfg = _cfg()
+    _device(cfg, device)
+    store = FileSnapshotStore(cfg.paths.state_dir / "configs")
+    try:
+        review = approve_config(store, device, snapshot, _actor(),
+                                str(registry.scrub(note)) if note else None)
+    except (OSError, ValueError) as exc:
+        _fail(str(exc))
+    if os.geteuid() == 0:
+        _chown_service(store.root / "state" / f"_approved-{device}.json", "scalar")
+    typer.echo(f"Approved running config {review.sha256[:12]} of {device}.")
+    if review.changes_since:
+        typer.echo(f"warning: it changed {review.changes_since} time(s) since; review "
+                   f"`scalar config history {device}`", err=True)
+
+
+def _review_text(cfg: Config, device: str) -> str | None:
+    """The `status` line about a device's configuration review; None without snapshots."""
+    root = cfg.paths.state_dir / "configs"
+    try:
+        if not root.is_dir():
+            return None
+        store = FileSnapshotStore(root)
+        if store.latest(device, "running") is None:
+            return None
+        review = config_review(store, device)
+    except (OSError, ValueError, KeyError):
+        return "review state is unreadable"
+    if review is None:
+        return "never approved"
+    return (f"approved {review.at:%Y-%m-%d} by {review.by}"
+            + (f"; {review.changes_since} change(s) since" if review.changes_since else ""))
 
 
 # ---- helpers --------------------------------------------------------------------------------
