@@ -84,6 +84,7 @@ device_app = typer.Typer(no_args_is_help=True, help="Device pinning and connecti
 rules_app = typer.Typer(no_args_is_help=True, help="Detection rules.")
 db_app = typer.Typer(no_args_is_help=True, help="PostgreSQL schema management.")
 notify_app = typer.Typer(no_args_is_help=True, help="Notification delivery checks.")
+findings_app = typer.Typer(invoke_without_command=True)
 archive_app = typer.Typer(no_args_is_help=True, help="Raw archive integrity.")
 web_app = typer.Typer(no_args_is_help=True, help="Browser dashboard and local web accounts.")
 app.add_typer(config_app, name="config")
@@ -93,6 +94,7 @@ app.add_typer(device_app, name="device")
 app.add_typer(rules_app, name="rules")
 app.add_typer(db_app, name="db")
 app.add_typer(notify_app, name="notify")
+app.add_typer(findings_app, name="findings")
 app.add_typer(archive_app, name="archive")
 app.add_typer(web_app, name="web")
 
@@ -1112,19 +1114,24 @@ def daemon(verbose: Annotated[bool, typer.Option("--verbose", "-v")] = False) ->
     run_service(_runtime())
 
 
-@app.command("findings")
+@findings_app.callback()
 def findings_list(
+    ctx: typer.Context,
     days: Annotated[int, typer.Option(help="Look back this many days")] = 7,
     min_severity: Annotated[str, typer.Option(help="info|low|medium|high|critical")] = "low",
+    unacked: Annotated[bool, typer.Option("--unacked", help="Hide acknowledged findings")] = False,
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
-    """List recent findings recorded by the service."""
+    """List recent findings recorded by the service, or acknowledge one."""
+    if ctx.invoked_subcommand is not None:
+        return
     cfg = _cfg()
     floor = Severity.parse(min_severity)
     since = datetime.now(UTC) - timedelta(days=days)
     database = _database(cfg)
     try:
-        docs = database.recent_findings(since, floor)
+        database.ensure_ack_table()
+        docs = database.triage_findings(since, floor, unacknowledged=unacked)
     except SQLAlchemyError as exc:
         _fail(f"cannot read findings: {type(exc).__name__}; run as the scalar database user")
     finally:
@@ -1133,9 +1140,31 @@ def findings_list(
         typer.echo(json.dumps(docs, indent=2))
         return
     for d in docs:
+        ack = d["acknowledged"]
         typer.echo(f"{d['observed_at'][:19]}  {d['severity']:<8} {d.get('device') or '-':<14} "
-                   f"{d['rule_id']}: {d['summary']}")
+                   f"{d['ack_id']}  {d['rule_id']}: {d['summary']}"
+                   + (f" [acknowledged by {ack['by']}]" if ack else ""))
     typer.echo(f"\n{len(docs)} finding(s) in the last {days} day(s)", err=True)
+
+
+@findings_app.command("ack")
+def findings_ack(
+    finding: Annotated[str, typer.Argument(help="Id from the notification or `scalar findings`")],
+    note: Annotated[str | None, typer.Option(help="What you concluded")] = None,
+) -> None:
+    """Record that you reviewed a finding. Alerts are not muted; a recurrence is open again."""
+    database = _database(_cfg())
+    try:
+        database.ensure_ack_table()
+        doc, count = database.acknowledge(finding, _actor(), note)
+    except KeyError:
+        _fail(f"no stored finding has the id {finding!r}; list ids with `scalar findings`")
+    except SQLAlchemyError as exc:
+        _fail(f"cannot acknowledge: {type(exc).__name__}; run as the scalar database user")
+    finally:
+        database.close()
+    typer.echo(f"Acknowledged {count} finding(s) of {doc['rule_id']} on "
+               f"{doc.get('device') or 'fleet'}: {doc['summary']}")
 
 
 @config_app.command("history")

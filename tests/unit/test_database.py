@@ -13,7 +13,7 @@ from scalar.config import Config
 from scalar.daemon.service import Service
 from scalar.detect.config_diff import diff_configs
 from scalar.detect.config_risk import load_risk_rules
-from scalar.detect.findings import Finding, from_config_diff, from_rule_hit
+from scalar.detect.findings import Finding, ack_id, from_config_diff, from_rule_hit
 from scalar.detect.rules import ListMatcher, RuleEngine, load_rules
 from scalar.detect.severity import Severity
 from scalar.parse.nslog import LogEvent, parse_line
@@ -25,6 +25,7 @@ from scalar.store.database import (
     Database,
     IndexedEvent,
     events,
+    finding_acks,
     hunt_runs,
 )
 from scalar.web.data import WebData
@@ -399,6 +400,56 @@ def test_retention_keeps_undelivered_findings(database: Database) -> None:
     database.delivery_result(database.pending(future)[0], None, future)
     database.prune(90, 400, future)
     assert database.counts()["findings"] == 0
+
+
+def test_acknowledgement_covers_stored_findings_but_not_a_recurrence(database: Database) -> None:
+    key = "rule|gateway|garbage\x00user"
+    database.save_finding(replace(finding(), dedup_key=key), ["smtp"], NOW)
+    database.save_finding(replace(finding(), dedup_key="other"), [], NOW)
+    delivered = database.pending(NOW)[0].finding  # what the email is rendered from
+    later = NOW + timedelta(minutes=5)
+    document, count = database.acknowledge(ack_id(delivered.dedup_key), "alice@host", "ok", later)
+    assert document["dedup_key"] == delivered.dedup_key and count == 1
+
+    docs = {doc["dedup_key"]: doc for doc in database.triage_findings(NOW)}
+    assert docs[delivered.dedup_key]["acknowledged"] == {
+        "at": later.isoformat(), "by": "alice@host", "note": "ok"}
+    assert docs["other"]["acknowledged"] is None
+    assert [doc["dedup_key"] for doc in database.triage_findings(NOW, unacknowledged=True)] == [
+        "other"]
+    assert database.counts()["pending_notifications"] == 1  # delivery is unaffected
+
+    again = later + timedelta(hours=7)
+    database.save_finding(replace(finding(), dedup_key=key, observed_at=again), ["siem"], again)
+    assert database.counts()["pending_notifications"] == 2  # never muted
+    opened = database.triage_findings(NOW, unacknowledged=True)
+    assert [doc["observed_at"] for doc in opened] == [again.isoformat(), NOW.isoformat()]
+    assert database.acknowledge(delivered.dedup_key, "bob@host", None, again)[1] == 2
+    docs = {doc["observed_at"]: doc for doc in database.triage_findings(NOW)
+            if doc["dedup_key"] != "other"}
+    assert {doc["acknowledged"]["by"] for doc in docs.values()} == {"bob@host"} and len(docs) == 2
+
+
+def test_acknowledge_rejects_an_unknown_id_and_scrubs_notes(database: Database) -> None:
+    with pytest.raises(KeyError):
+        database.acknowledge("0" * 16, "alice@host", None, NOW)
+    Credential("admin", "ack-test-secret")
+    database.save_finding(finding(), [], NOW)
+    database.acknowledge("test-key", "alice@host", "used ack-test-secret", NOW)
+    acknowledged = database.triage_findings(NOW)[0]["acknowledged"]
+    assert acknowledged["note"] == "used ***REDACTED***"
+
+
+def test_ack_table_is_added_to_an_existing_database_and_pruned(database: Database) -> None:
+    database.save_finding(finding(), [], NOW)
+    finding_acks.drop(database.engine)
+    database.ensure_ack_table()
+    database.ensure_ack_table()
+    database.check()
+    database.acknowledge("test-key", "alice@host", None, NOW)
+    database.prune(90, 400, NOW + timedelta(days=401))
+    with database.engine.connect() as connection:
+        assert connection.execute(select(finding_acks)).all() == []
 
 
 def test_malformed_log_fields_do_not_block_postgresql(database: Database) -> None:

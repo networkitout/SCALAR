@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+import hashlib
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -38,6 +39,12 @@ class Finding:
     cve: tuple[str, ...] = ()
     mitre: tuple[str, ...] = ()
     references: tuple[str, ...] = ()
+
+
+def ack_id(dedup_key: str) -> str:
+    """Shell-safe id for ``scalar findings ack``. Dedup keys contain ``|`` and can carry
+    log-derived text, so they must never be printed as part of a command to paste."""
+    return hashlib.sha256(dedup_key.encode("utf-8", "backslashreplace")).hexdigest()[:16]
 
 
 def finding_document(finding: Finding) -> dict[str, Any]:
