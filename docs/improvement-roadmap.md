@@ -157,7 +157,7 @@ Each item is high impact and roughly M effort. The order is the recommended buil
 
 ## Needs validation on a real appliance
 
-- **Syslog framing per firmware.** 14.1-29+ exports management logs as RFC 5424. Capture samples from the raw archive and confirm the classifier's tag map.
+- **Syslog framing per firmware.** The `CMD_EXECUTED` format is checked against lines published by Citrix (`ADM_User`, unescaped quotes, empty host name). 14.1-29+ exports management logs as RFC 5424. Capture samples from the raw archive and confirm the classifier's tag map.
 - **File-integrity monitoring (Tier 1.1).** Run `tests/prod/test_fim_feasibility.py` (marker `prod_probe`) on an HA secondary of 13.1, 13.1-FIPS and 14.1, as `sc_fim` and once as `sc_nitro`, and confirm:
   - **Paths:** which watched directories each account can list and read; whether `/nsconfig`, `/var/pubkey`, `/var/cron/tabs` and `/etc` are listable through NITRO at all; and whether firmware restricts `systemfile` to a fixed set of locations.
   - **Listing shape:** the fields, the `filemode` values (array vs string, `DIRECTORY`), the `filesize` type, and whether a listing ever carries `filecontent`.

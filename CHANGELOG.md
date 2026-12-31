@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+**Log format of current firmware.** Checked against log lines published by Citrix for 13.1 and
+14.1, which differ from the format SCALAR expected:
+
+- `User nsroot - ADM_User NONE - Remote_ip ...` was read as a user named
+  `nsroot - ADM_User NONE`. No administrator matched `syslog.admin_users`, so every command
+  raised `mgmt-unknown-admin-user`, and attributions showed the wrong name.
+- Commands are logged with unescaped quotes. Text after the first inner quote was lost, so
+  `shell "cat /nsconfig/keys/..."` did not trigger `mgmt-key-access`.
+- Lines from an appliance without a host name were read with the wrong time zone if the
+  device's `timezone` was not UTC.
+
+The summary of a configuration change now names the account behind each privileged grant
+instead of leaving the list empty.
+
 **Advisory data (2026-12-29).** The CVE table now covers Citrix bulletins CTX697305
 (November 12) and CTX697390 (December 10). Minimum safe builds are now 14.1-73.64,
 13.1-64.43 and 13.1-FIPS/NDcPP 37.296. Both bulletins include flaws that need no special
