@@ -535,7 +535,7 @@ peer-authenticated control socket; the browser process never receives the vault 
 | Configuration | View redacted snapshots and unified DIFFs against a selected historical snapshot; approve a running snapshot you reviewed |
 | Traffic trace | Search the indexed configurations by URL or by back-end server and see the chain between them: VIP, content-switching and responder policies, LB vservers, service groups, servers, GSLB and Gateway hops, now or as of an earlier time. Host names are also resolved through DNS from the SCALAR host, and those matches are labelled. Download the redacted result as JSON or CSV. Open to every role |
 | Operations / Archive | Search retained raw logs and verify integrity against an optional external chain head |
-| Operations / Vault | Download a passphrase-encrypted backup and restore credentials under the current host key |
+| Operations / Vault | See the vault's status. Backup, restore and rekey run on the server only (`scalar vault`) |
 | Operations / Host setup | Generate appliance commands, rsyslog configuration, and firewall rules for an administrator to review/apply |
 | Operations / Audit trail | Inspect requested/completed/failed administration operations without secret payloads |
 | My account | Change your own password; changing it invalidates existing sessions |
@@ -661,9 +661,9 @@ Other legacy accounts become operators. Review roles after upgrading.
 **Host-managed boundaries:** storage paths and the OS administrator group are visible but
 require a coordinated migration outside the UI. Initial vault bootstrap, sealed master-key
 rekey, OS package installation, systemd egress policy, firewall application, and TLS proxy setup
-still require a host administrator. The UI does not expose a root shell. Backup restore pauses
-monitoring, verifies every entry, preserves the current host key, and leaves monitoring paused
-for review. Backups missing referenced credentials are rejected.
+still require a host administrator. The UI does not expose a root shell. Vault
+backup and restore are host commands too: a backup contains every stored password, so a
+dashboard login alone must not be able to take one.
 
 ## Offline forensic analysis (no service or appliance access)
 

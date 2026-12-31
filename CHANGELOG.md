@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**Vault backup and restore left the dashboard.** An administrator could download a backup with
+every stored password, encrypted with a passphrase of their own choice, so one stolen dashboard
+password was enough to read every appliance credential. Both now run on the server only:
+`sudo scalar vault backup|restore`. The control socket refuses the old actions.
+
 **Advisory data (2026-12-29).** The CVE table now covers Citrix bulletins CTX697305
 (November 12) and CTX697390 (December 10). Minimum safe builds are now 14.1-73.64,
 13.1-64.43 and 13.1-FIPS/NDcPP 37.296. Both bulletins include flaws that need no special
