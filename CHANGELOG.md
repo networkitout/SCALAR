@@ -25,7 +25,8 @@ pipes. The command now exists and takes a short hexadecimal id:
 - The `finding_acks` table is created automatically and follows `retention.findings_days`.
 
 **Dependencies.** `requirements.lock` is regenerated to match the minimum versions in
-`pyproject.toml` (psycopg 3.3.10 or later).
+`pyproject.toml` (psycopg 3.3.10, sqlalchemy 2.1.10, typer 0.30.1 and uvicorn 0.58.0, or
+later).
 
 **Reviews in the dashboard.** Findings show who acknowledged them and can be filtered to those
 nobody has. Operators and administrators can acknowledge a finding from its details, and
