@@ -96,7 +96,10 @@ class WebhookNotifier:
         body = formats.slack_payload(f) if self.cfg.format == "slack" else formats.to_ecs(f)
         data = json.dumps(body, default=str)
         guard_outbound(data)
+        # The server's trust store, as for SMTP and the SIEM: httpx's default is the certifi
+        # bundle, which rejects endpoints signed by an internal CA.
         async with httpx.AsyncClient(transport=self.transport, timeout=20,
+                                     verify=ssl.create_default_context(),
                                      follow_redirects=False) as client:
             resp = await client.post(self.cfg.url, content=data,
                                      headers={"Content-Type": "application/json"})
