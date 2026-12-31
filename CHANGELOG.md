@@ -10,6 +10,10 @@ Existing accounts keep working unchanged. Once somebody uses the feature, older 
 the user file instead of ignoring the second factor. `web.require_second_factor: admins` (or
 `everyone`) makes it mandatory. New dependencies: `webauthn`, `segno`.
 
+**Docker.** `db` no longer stays unhealthy, and rsyslog can rotate its quarantine file, when the
+checkout was made with a restrictive umask such as 007. `deploy/docker/nginx-scalar.conf` and
+`nginx-scalar-install.sh` set up HTTPS access through nginx on port 8443.
+
 **Vault backup and restore left the dashboard.** An administrator could download a backup with
 every stored password, encrypted with a passphrase of their own choice, so one stolen dashboard
 password was enough to read every appliance credential. Both now run on the server only:

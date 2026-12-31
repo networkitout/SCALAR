@@ -443,6 +443,10 @@ script reuses that certificate. It removes the new site again if `nginx -t` fail
 sudo sh deploy/docker/nginx-scalar-install.sh scalar.example.internal
 ```
 
+Set `public_url` and `allowed_hosts` as above, with the port, and restart `web`. Passkeys belong
+to the host name, not the port: if another application on that name uses them too, the browser
+offers its passkeys here as well, and SCALAR refuses them.
+
 ### Temporary internal HTTP (native only)
 
 For an explicitly trusted internal network, enable HTTP with a specific server IPv4 address
