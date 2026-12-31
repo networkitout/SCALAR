@@ -9,14 +9,15 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
+from pydantic import TypeAdapter, ValidationError
 
 from scalar.secrets.vault import atomic_write
 
@@ -32,15 +33,46 @@ class LoginThrottled(AuthenticationError):
     pass
 
 
+class LoginExpired(AuthenticationError):
+    pass
+
+
+@dataclass(frozen=True)
+class Passkey:
+    id: str  # credential id and public key, base64url
+    public_key: str
+    sign_count: int
+    name: str
+    created: str
+    rp_id: str  # the host name it was registered for; it works nowhere else
+
+
 @dataclass(frozen=True)
 class User:
     password_hash: str
     role: Role = "admin"
     enabled: bool = True
+    totp: str | None = None  # sealed with the vault key (web/mfa.py)
+    totp_step: int = 0  # last time step used, so that a code works once
+    recovery_codes: tuple[str, ...] = ()  # digests
+    passkeys: tuple[Passkey, ...] = ()
+    stamp: str = ""  # changed to end the account's sessions
 
     @property
     def version(self) -> str:
-        return hashlib.sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()
+        """Sessions end when this changes. Using a code or adding a passkey does not."""
+        identity = [self.password_hash, self.role, self.enabled, self.stamp]
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+    def replace(self, **changes: Any) -> User:
+        return replace(self, **changes)
+
+    def without_second_factors(self) -> User:
+        return self.replace(totp=None, totp_step=0, recovery_codes=(), passkeys=(),
+                            stamp=secrets.token_hex(8))
+
+
+_USER = TypeAdapter(User)
 
 
 def load_accounts(path: Path) -> dict[str, User]:
@@ -49,7 +81,7 @@ def load_accounts(path: Path) -> dict[str, User]:
     if path.stat().st_size > 1048576:
         raise AuthenticationError("web user file exceeds its size limit")
     document = json.loads(path.read_bytes())
-    if document.get("version") not in (1, 2) or not isinstance(document.get("users"), dict):
+    if document.get("version") not in (1, 2, 3) or not isinstance(document.get("users"), dict):
         raise AuthenticationError("invalid web user file")
     users = {}
     legacy_admin = "admin" if "admin" in document["users"] else next(iter(document["users"]), None)
@@ -64,14 +96,13 @@ def load_accounts(path: Path) -> dict[str, User]:
             and value.get("role") in ("admin", "operator", "viewer")
             and isinstance(value.get("enabled"), bool)
         ):
-            users[name] = User(value["password_hash"], value["role"], value["enabled"])
+            try:
+                users[name] = _USER.validate_python(value)
+            except ValidationError:
+                raise AuthenticationError("invalid web user entry") from None
         else:
             raise AuthenticationError("invalid web user entry")
     return users
-
-
-def load_users(path: Path) -> dict[str, str]:
-    return {name: user.password_hash for name, user in load_accounts(path).items() if user.enabled}
 
 
 @contextmanager
@@ -93,6 +124,27 @@ def account_lock(path: Path) -> Iterator[None]:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
+def change_accounts(path: Path, change: Callable[[dict[str, User]], dict[str, User]]) -> None:
+    with account_lock(path):
+        users = change(load_accounts(path))
+        if not any(user.enabled and user.role == "admin" for user in users.values()):
+            raise AuthenticationError("at least one enabled administrator must remain")
+        # Version 3 makes a release without second factors refuse the file, not ignore them.
+        version = 3 if any(user.totp or user.passkeys for user in users.values()) else 2
+        atomic_write(path, json.dumps(
+            {"version": version, "users": {name: asdict(user) for name, user in users.items()}},
+            indent=2).encode())
+
+
+def change_user(path: Path, username: str, change: Callable[[User], User]) -> None:
+    def apply(users: dict[str, User]) -> dict[str, User]:
+        if username not in users:
+            raise AuthenticationError("user does not exist")
+        return {**users, username: change(users[username])}
+
+    change_accounts(path, apply)
+
+
 def update_user(
     path: Path,
     username: str,
@@ -112,30 +164,22 @@ def update_user(
     if role is not None and role not in ("admin", "operator", "viewer"):
         raise AuthenticationError("invalid user role")
     encoded = PasswordHasher().hash(password) if password is not None else None
-    with account_lock(path):
-        users = load_accounts(path)
+
+    def apply(users: dict[str, User]) -> dict[str, User]:
         previous = users.get(username)
         if create_only and previous is not None:
             raise AuthenticationError("user already exists")
         if previous is None and (encoded is None or remove):
             raise AuthenticationError("user does not exist")
         if remove:
-            users.pop(username)
-        else:
-            users[username] = User(
-                encoded or (previous.password_hash if previous else ""),
-                role if role is not None else previous.role if previous else "admin",
-                enabled if enabled is not None else previous.enabled if previous else True,
-            )
-        if not any(user.enabled and user.role == "admin" for user in users.values()):
-            raise AuthenticationError("at least one enabled administrator must remain")
-        atomic_write(
-            path,
-            json.dumps(
-                {"version": 2, "users": {name: asdict(user) for name, user in users.items()}},
-                indent=2,
-            ).encode(),
-        )
+            return {name: user for name, user in users.items() if name != username}
+        base = previous or User("")
+        return {**users, username: base.replace(
+            password_hash=encoded or base.password_hash,
+            role=role if role is not None else base.role,
+            enabled=enabled if enabled is not None else base.enabled)}
+
+    change_accounts(path, apply)
 
 
 def set_password(path: Path, username: str, password: str) -> None:
@@ -152,6 +196,14 @@ class Session:
     authenticated_at: float = field(default_factory=time.monotonic)
 
 
+@dataclass
+class PendingLogin:
+    """A sign-in whose password was right and whose code is still missing."""
+    username: str
+    version: str
+    attempts: int = 0
+
+
 class AuthStore:
     def __init__(self, path: Path, *, session_seconds: int = 28800) -> None:
         self.path = path
@@ -161,6 +213,9 @@ class AuthStore:
         self._sessions: OrderedDict[str, Session] = OrderedDict()
         self._attempts: OrderedDict[str, list[float]] = OrderedDict()
         self._failures: OrderedDict[str, list[float]] = OrderedDict()
+        self._codes: OrderedDict[str, list[float]] = OrderedDict()
+        self._held: dict[str, OrderedDict[str, tuple[float, Any]]] = {}
+        self._sign_counts: dict[str, int] = {}
         self._lock = threading.Lock()
         self._cache: tuple[tuple[int, int, int], dict[str, User]] | None = None
         self._verifications = threading.BoundedSemaphore(2)
@@ -183,25 +238,34 @@ class AuthStore:
     def _key(value: str) -> str:
         return hashlib.sha256(value.encode()).hexdigest()
 
-    def login(self, username: str, password: str, remote: str) -> tuple[str, Session]:
+    @staticmethod
+    def _recent(record: OrderedDict[str, list[float]], key: str, seconds: int) -> list[float]:
         now = time.monotonic()
+        return [stamp for stamp in record.get(key, []) if now - stamp < seconds]
+
+    def _count(self, record: OrderedDict[str, list[float]], key: str, seconds: int) -> None:
+        record[key] = [*self._recent(record, key, seconds), time.monotonic()]
+        record.move_to_end(key)
+        while len(record) > 4096:
+            record.popitem(last=False)
+
+    def admit(self, remote: str) -> None:
+        """Count a sign-in attempt from an address; a completed sign-in clears the count."""
         with self._lock:
-            attempts = [stamp for stamp in self._attempts.get(remote, []) if now - stamp < 300]
-            if len(attempts) >= 5:
+            if len(self._recent(self._attempts, remote, 300)) >= 5:
                 raise LoginThrottled("too many login attempts; try again in five minutes")
-            self._attempts[remote] = [*attempts, now]
-            self._attempts.move_to_end(remote)
-            while len(self._attempts) > 4096:
-                self._attempts.popitem(last=False)
-            account = username.casefold()
-            failures = [stamp for stamp in self._failures.get(account, []) if now - stamp < 900]
-            if len(failures) >= 10:
+            self._count(self._attempts, remote, 300)
+
+    def check_password(self, username: str, password: str, remote: str) -> User:
+        account = username.casefold()
+        self.admit(remote)
+        with self._lock:
+            if len(self._recent(self._failures, account, 900)) >= 10:
                 raise LoginThrottled("too many failed sign-ins for this account; try again later")
         if not self._verifications.acquire(blocking=False):
             raise LoginThrottled("login service is busy; try again shortly")
         try:
-            users = self._accounts()
-            user = users.get(username)
+            user = self._accounts().get(username)
             encoded = user.password_hash if user else self._dummy
             try:
                 valid: bool = self._hasher.verify(encoded, password)
@@ -209,14 +273,22 @@ class AuthStore:
                 valid = False
             if not valid or user is None or not user.enabled:
                 with self._lock:
-                    recent = [s for s in self._failures.get(username.casefold(), [])
-                              if time.monotonic() - s < 900]
-                    self._failures[username.casefold()] = [*recent, time.monotonic()]
-                    while len(self._failures) > 4096:
-                        self._failures.popitem(last=False)
+                    self._count(self._failures, account, 900)
                 raise AuthenticationError("invalid username or password")
         finally:
             self._verifications.release()
+        return user
+
+    def login(self, username: str, password: str, remote: str) -> tuple[str, Session | None]:
+        """A session, or None and a token for submit_code() if the account uses codes."""
+        user = self.check_password(username, password, remote)
+        if user.totp is None:
+            return self.grant(username, user, remote)
+        token = secrets.token_urlsafe(32)
+        self.hold("login", token, PendingLogin(username, user.version))
+        return token, None
+
+    def grant(self, username: str, user: User, remote: str) -> tuple[str, Session]:
         token = secrets.token_urlsafe(32)
         session = Session(
             username,
@@ -227,11 +299,88 @@ class AuthStore:
         )
         with self._lock:
             self._attempts.pop(remote, None)
-            self._failures.pop(username.casefold(), None)
+            for record in (self._failures, self._codes):
+                record.pop(username.casefold(), None)
             self._sessions[self._key(token)] = session
             while len(self._sessions) > 1024:
                 self._sessions.popitem(last=False)
         return token, session
+
+    def count_code(self, username: str) -> None:
+        """Count a code attempt against the account, before the code is checked."""
+        account = username.casefold()
+        with self._lock:
+            if len(self._recent(self._codes, account, 900)) >= 10:
+                raise LoginThrottled("too many wrong codes for this account; try again later")
+            self._count(self._codes, account, 900)
+
+    def code_accepted(self, username: str) -> None:
+        with self._lock:
+            self._codes.pop(username.casefold(), None)
+
+    def submit_code(self, token: str) -> str:
+        """Count one attempt for a sign-in and return the account it is for. The account's own
+        count continues when a sign-in is started over."""
+        pending = self.held("login", token)
+        if pending is None or pending.attempts >= 5:
+            self.held("login", token, remove=True)
+            raise LoginExpired("sign-in expired; enter your password again")
+        self.count_code(pending.username)
+        pending.attempts += 1
+        return str(pending.username)
+
+    def complete(self, token: str, remote: str) -> tuple[str, Session]:
+        """Finish a sign-in whose code was accepted."""
+        pending = self.held("login", token, remove=True)
+        user = self._accounts().get(pending.username) if pending else None
+        if user is None or not user.enabled or user.version != pending.version:
+            raise LoginExpired("sign-in expired; enter your password again")
+        return self.grant(pending.username, user, remote)
+
+    def hold(self, kind: str, owner: str, value: Any, seconds: int = 300) -> None:
+        """Keep a short-lived value (a challenge, an unconfirmed secret) for a token."""
+        with self._lock:
+            held = self._held.setdefault(kind, OrderedDict())
+            held[self._key(owner)] = (time.monotonic() + seconds, value)
+            held.move_to_end(self._key(owner))
+            while len(held) > 4096:
+                held.popitem(last=False)
+
+    def held(self, kind: str, owner: str, *, remove: bool = False) -> Any:
+        with self._lock:
+            held = self._held.get(kind, OrderedDict())
+            expires, value = held.get(self._key(owner), (0.0, None))
+            if remove or expires <= time.monotonic():
+                held.pop(self._key(owner), None)
+            return value if expires > time.monotonic() else None
+
+    def account(self, username: str) -> User | None:
+        return self._accounts().get(username)
+
+    def passkey(self, credential_id: str) -> tuple[str, User, Passkey] | None:
+        for name, user in self._accounts().items():
+            for key in user.passkeys:
+                if key.id == credential_id and user.enabled:
+                    return name, user, key
+        return None
+
+    def sign_count(self, key: Passkey, new: int | None = None) -> int:
+        """The highest signature counter seen; a lower one means a copied key. The web process
+        cannot write the user file, so a restart falls back to the count at registration."""
+        with self._lock:
+            if new is not None:
+                self._sign_counts[key.id] = new
+            return max(key.sign_count, self._sign_counts.get(key.id, 0))
+
+    def logout_others(self, token: str) -> int:
+        with self._lock:
+            keep = self._key(token)
+            current = self._sessions.get(keep)
+            others = [key for key, session in self._sessions.items()
+                      if current and key != keep and session.username == current.username]
+            for key in others:
+                del self._sessions[key]
+            return len(others)
 
     def session(self, token: str) -> Session | None:
         key = self._key(token)
@@ -258,9 +407,10 @@ class AuthStore:
         current = self.session(token)
         if current is None:
             raise AuthenticationError("session expired")
-        temporary, verified = self.login(current.username, password, remote)
-        self.logout(temporary)
-        refreshed = replace(current, authenticated_at=verified.authenticated_at)
+        self.check_password(current.username, password, remote)
+        refreshed = replace(current, authenticated_at=time.monotonic())
         with self._lock:
+            self._attempts.pop(remote, None)
+            self._failures.pop(current.username.casefold(), None)
             self._sessions[self._key(token)] = refreshed
         return refreshed

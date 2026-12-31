@@ -442,17 +442,26 @@ def test_bootstrap_twice_refuses(cfg_path: Path, docker_key: Path) -> None:
 
 def test_rekey_with_key_file(cfg_path: Path, docker_key: Path) -> None:
     from scalar.secrets.key_file import read_key_file
+    from scalar.web.auth import change_user, load_accounts, set_password
+    from scalar.web.mfa import seal, unseal
 
     escrow = cfg_path.parent / "escrow.json"
     assert runner.invoke(cli.app, ["--config", str(cfg_path), "bootstrap",
                                    "--escrow-out", str(escrow)]).exit_code == 0
     old = read_key_file(docker_key)
+    document = yaml.safe_load(cfg_path.read_text())
+    document["paths"]["state_dir"] = str(cfg_path.parent)
+    cfg_path.write_text(yaml.safe_dump(document))
+    users = cfg_path.parent / "web-users.json"
+    set_password(users, "admin", "rekey-test-only-password")
+    change_user(users, "admin", lambda user: user.replace(totp=seal(old, "admin", "SECRET")))
     r = runner.invoke(cli.app, ["--config", str(cfg_path), "vault", "rekey",
                                 str(cfg_path.parent / "escrow2.json")])
     assert r.exit_code == 0, r.output
     new = read_key_file(docker_key)
     assert new != old
     Vault.open(cfg_path.parent / "vault", new)
+    assert unseal(new, "admin", load_accounts(users)["admin"].totp) == "SECRET"
 
 
 # ---- scalar health (container HEALTHCHECK) --------------------------------------------------

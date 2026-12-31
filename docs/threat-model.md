@@ -10,7 +10,7 @@
 | Config history | `/var/lib/scalar/configs` (raw, 0600) | Forensic record. Contains NetScaler-encrypted secrets and password hashes |
 | Findings | PostgreSQL findings/outbox, SIEM, email | Incident evidence |
 | Raw syslog | `/var/lib/scalar/archive`, daily zstd frames and manifests | Unredacted forensic data; treat backups as sensitive |
-| Web login hashes | `/var/lib/scalar/web-users.json` (Argon2id, 0600) | Authorizes browser access to monitoring evidence |
+| Web login hashes | `/var/lib/scalar/web-users.json` (0600): Argon2id password hashes, authenticator secrets encrypted under a key derived from the vault key, hashed recovery codes, public keys of passkeys | Authorizes browser access to monitoring evidence |
 
 ## Trust boundaries
 
@@ -35,7 +35,11 @@
    CSRF and origin checks remain active. Local administrator,
    operator, and viewer roles are enforced by both the web API and daemon control socket.
    Mutations require recent authentication and produce administration audit records.
-   SSO and MFA are not built in. Settings saved from the browser cannot change appliance
+   Users can turn on authenticator codes and passkeys, but nothing forces them to, and SSO is
+   not built in. Codes are checked, used up and stored by the daemon; passkey signatures and
+   passwords are checked by the web process. The daemon believes the user name the web process
+   sends, so two-factor sign-in protects against stolen passwords, not against a compromised
+   web process. Settings saved from the browser cannot change appliance
    addresses, TLS trust files, credential references, new appliances or notification
    destinations (`web.allow_sensitive_settings`, host-managed and false by default), so a
    compromised administrator session cannot redirect vault credentials to another host. Vault

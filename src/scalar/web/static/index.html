@@ -28,6 +28,14 @@
           <div class="password-field"><input id="password" name="password" type="password" autocomplete="current-password" maxlength="256" required><button id="show-password" type="button" class="icon-button" title="Show password" aria-label="Show password"><i data-lucide="eye"></i></button></div>
           <p id="login-error" class="error-text" role="alert" hidden></p>
           <button id="login-submit" class="primary-button" type="submit">Sign in <i data-lucide="arrow-right"></i></button>
+          <button id="passkey-login" class="secondary-button" type="button" hidden><i data-lucide="fingerprint"></i>Sign in with a passkey</button>
+        </form>
+        <form id="code-form" hidden>
+          <label for="login-code">Authenticator or recovery code</label>
+          <input id="login-code" name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="64" required>
+          <p id="code-error" class="error-text" role="alert" hidden></p>
+          <button id="code-submit" class="primary-button" type="submit">Verify <i data-lucide="arrow-right"></i></button>
+          <button id="code-cancel" class="secondary-button" type="button">Use another account</button>
         </form>
         <p class="auth-trust"><i data-lucide="lock-keyhole"></i>Authorized operators only</p>
       </section>

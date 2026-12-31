@@ -617,15 +617,82 @@ async function loadView() {
   }
 }
 
-function showLogin() { state.session = null; state.overview = null; state.records = []; state.request += 1; AdminUI.reset(); $("#content").replaceChildren(); $("#detail-body").replaceChildren(); $("#application").hidden = true; $("#auth-view").hidden = false; $("#boot").hidden = true; $("#detail-dialog").close(); $("#confirm-dialog").close(); $("#password").value = ""; document.title = "Sign in | scalar"; icons(); }
+const Passkeys = (() => {
+  const decode = (text) => Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), (character) => character.charCodeAt(0));
+  const encode = (buffer) => btoa(String.fromCharCode(...new Uint8Array(buffer))).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+  const descriptors = (items = []) => items.map((item) => ({ ...item, id: decode(item.id) }));
+  const supported = () => !!globalThis.PublicKeyCredential;
+
+  async function ask(ceremony) {
+    try { return await ceremony(); }
+    catch (error) {
+      if (error.name === "InvalidStateError") throw new Error("This device already has a passkey for your account");
+      if (error.name === "NotAllowedError" || error.name === "AbortError") throw new Error("The passkey request was cancelled or timed out");
+      throw new Error("This browser could not use a passkey here");
+    }
+  }
+  const serialize = (credential, fields) => ({ id: credential.id, rawId: encode(credential.rawId), type: credential.type, response: Object.fromEntries(fields.filter((name) => credential.response[name]).map((name) => [name, encode(credential.response[name])])) });
+
+  async function create(options) {
+    const publicKey = { ...options, challenge: decode(options.challenge), user: { ...options.user, id: decode(options.user.id) }, excludeCredentials: descriptors(options.excludeCredentials) };
+    return serialize(await ask(() => navigator.credentials.create({ publicKey })), ["clientDataJSON", "attestationObject"]);
+  }
+  async function get(options) {
+    const publicKey = { ...options, challenge: decode(options.challenge), allowCredentials: descriptors(options.allowCredentials) };
+    return serialize(await ask(() => navigator.credentials.get({ publicKey })), ["clientDataJSON", "authenticatorData", "signature", "userHandle"]);
+  }
+  return { supported, create, get };
+})();
+
+let pendingLogin = null;
+function askCode(token) {
+  pendingLogin = token;
+  $("#login-form").hidden = !!token; $("#code-form").hidden = !token;
+  $("#login-code").value = ""; $("#code-error").hidden = true;
+  $(token ? "#login-code" : "#username").focus();
+}
+async function loginStatus() {
+  const auth = await api("auth");
+  $("#setup-message").hidden = auth.configured;
+  $("#login-submit").disabled = !auth.configured;
+  $("#passkey-login").hidden = !auth.passkeys || !Passkeys.supported();
+}
+
+function showLogin() { loginStatus().catch(() => {}); askCode(null); state.session = null; state.overview = null; state.records = []; state.request += 1; AdminUI.reset(); $("#content").replaceChildren(); $("#detail-body").replaceChildren(); $("#application").hidden = true; $("#auth-view").hidden = false; $("#boot").hidden = true; $("#detail-dialog").close(); $("#confirm-dialog").close(); $("#password").value = ""; document.title = "Sign in | scalar"; icons(); }
 function showApp(session) { state.session = session; state.adminDirty = false; $("#session-name").textContent = session.username; $("#application").hidden = false; $("#auth-view").hidden = true; $("#boot").hidden = true; $("#demo-banner").hidden = !session.demo; $("#logout").hidden = !!session.demo; document.querySelectorAll("[data-roles]").forEach(link => { link.hidden = !link.dataset.roles.split(",").includes(session.role); }); closeMenu(); loadView(); }
 function closeMenu() { $("#sidebar").classList.remove("open"); $("#scrim").hidden = true; }
 
 $("#login-form").addEventListener("submit", async (event) => {
   event.preventDefault(); $("#login-error").hidden = true; $("#login-submit").disabled = true;
-  try { await api("login", { method: "POST", body: JSON.stringify({ username: $("#username").value, password: $("#password").value }) }); $("#password").value = ""; showApp(await api("session")); }
+  try { await api("login", { method: "POST", body: JSON.stringify({ username: $("#username").value, password: $("#password").value }) }).then(async (result) => { $("#password").value = ""; if (result.code_required) askCode(result.token); else showApp(await api("session")); }); }
   catch (error) { $("#login-error").textContent = error.message; $("#login-error").hidden = false; }
   finally { $("#login-submit").disabled = false; }
+});
+$("#code-form").addEventListener("submit", async (event) => {
+  event.preventDefault(); $("#code-error").hidden = true; $("#code-submit").disabled = true;
+  try {
+    const result = await api("login/code", { method: "POST", body: JSON.stringify({ token: pendingLogin, code: $("#login-code").value }) });
+    askCode(null);
+    showApp(await api("session"));
+    if (result.method === "recovery") toast(`Recovery code used. ${result.recovery_remaining} left.`);
+  } catch (error) {
+    const expired = error.status === 401;
+    if (expired) askCode(null);
+    const target = $(expired ? "#login-error" : "#code-error");
+    target.textContent = error.message; target.hidden = false;
+    if (!expired) $("#login-code").select();
+  } finally { $("#code-submit").disabled = false; }
+});
+$("#code-cancel").addEventListener("click", () => askCode(null));
+$("#passkey-login").addEventListener("click", async () => {
+  $("#login-error").hidden = true; $("#passkey-login").disabled = true;
+  try {
+    const { token, options } = await api("login/passkey/start", { method: "POST", body: "{}" });
+    const credential = await Passkeys.get(options);
+    await api("login/passkey", { method: "POST", body: JSON.stringify({ token, credential }) });
+    showApp(await api("session"));
+  } catch (error) { $("#login-error").textContent = error.message; $("#login-error").hidden = false; }
+  finally { $("#passkey-login").disabled = false; }
 });
 $("#show-password").addEventListener("click", () => { const show = $("#password").type === "password"; $("#password").type = show ? "text" : "password"; $("#show-password").setAttribute("aria-label", show ? "Hide password" : "Show password"); $("#show-password").title = show ? "Hide password" : "Show password"; });
 $("#logout").addEventListener("click", async () => { try { await api("logout", { method: "POST", body: "{}" }); showLogin(); } catch (error) { toast(error.message); } });
@@ -644,9 +711,7 @@ setInterval(() => { if (state.session && !state.adminDirty && !document.hidden &
 (async () => {
   icons();
   try {
-    const auth = await api("auth");
-    $("#setup-message").hidden = auth.configured;
-    $("#login-submit").disabled = !auth.configured;
+    await loginStatus();
     try { showApp(await api("session")); } catch { showLogin(); }
   } catch { $("#boot").replaceChildren(element("span", { class: "brand", text: "SCALAR" }), element("p", { class: "error-text", text: "Unable to reach the web service." }), element("button", { class: "secondary-button", onclick: () => location.reload(), text: "Retry" })); }
 })();

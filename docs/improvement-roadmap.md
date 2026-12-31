@@ -96,7 +96,7 @@ Each item is high impact and roughly M effort. The order is the recommended buil
    - validated rules from the 39-rule compromise pack.
 
    Use a live path that is safe against slow regexes (bounded patterns or a timeout guard). *(logdet-exploit-agnostic-shell-behaviors, logdet-2026-signals-safe-live-promotion)*
-7. **Make the monitor's privilege separation real.** The web UI and the daemon run as the same user. The control socket trusts a self-asserted `actor` and exposes `vault.backup`, which exports the vault master key. One phished dashboard password (there is no MFA) therefore yields every NetScaler credential. To fix:
+7. **Make the monitor's privilege separation real.** The web UI and the daemon run as the same user. The control socket trusts a self-asserted `actor` and exposes `vault.backup`, which exports the vault master key. One phished dashboard password of a user without two-factor sign-in therefore yields every NetScaler credential. To fix:
    - run the web UI as its own `scalar-web` user with a read-mostly DB role;
    - remove `vault.backup`/`vault.restore` from the web (the root CLI keeps them);
    - hash-chain `administration.jsonl`;

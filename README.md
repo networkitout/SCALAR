@@ -390,6 +390,10 @@ Repeat `web user-set <name>` to add an administrator or reset a password; existi
 for that user end. After the first account, manage users and roles from **Users** in the
 dashboard.
 
+After signing in, open **My account** (your name, bottom left) and turn on authenticator codes
+or add a passkey. Lost both? `sudo scalar web mfa-reset <name>` on the server lets the password
+alone sign in again. See [Two-factor sign-in](docs/operations.md#two-factor-sign-in).
+
 **2. Start it** (native only; in Docker the `web` container is already running):
 
 ```bash
