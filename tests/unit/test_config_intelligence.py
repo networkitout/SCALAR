@@ -48,9 +48,12 @@ def test_feature_indicators_map_to_packaged_cves_without_claiming_exploitation()
 
 def test_feature_indicators_cite_current_advisories() -> None:
     rules = {rule.id: rule for rule in load_config_intelligence().rules}
-    assert {"CVE-2026-8452", "CVE-2026-19490"} <= set(rules["gateway-or-aaa-configured"].cves)
-    assert {"CVE-2026-19490", "CVE-2026-88779", "CVE-2026-107406"} <= set(
+    assert {"CVE-2026-8452", "CVE-2026-19490", "CVE-2026-107412", "CVE-2026-120864",
+            "CVE-2026-141111"} <= set(rules["gateway-or-aaa-configured"].cves)
+    assert "CVE-2026-120864" in rules["hdx-content-routing-configured"].cves
+    assert {"CVE-2026-19490", "CVE-2026-88779", "CVE-2026-107406", "CVE-2026-107413"} <= set(
         rules["saml-configured"].cves)
+    assert "CVE-2026-107413" not in rules["saml-idp-configured"].cves  # SAML action only
     assert "CVE-2026-8452" not in rules["saml-configured"].cves  # gated on Gateway/AAA
     assert {"CVE-2026-3055", "CVE-2026-8451"} <= set(rules["saml-idp-configured"].cves)
 

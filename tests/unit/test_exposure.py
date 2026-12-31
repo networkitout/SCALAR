@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 import pytest
@@ -67,9 +67,9 @@ def by_id(report: ExposureReport) -> dict[str, AdvisoryResult]:
     return {r.advisory.id: r for r in report.results}
 
 
-def test_88771_fixed_14_1_without_saml_is_clean() -> None:
+def test_88771_fixed_14_1_without_saml_is_clear_of_the_saml_bulletins() -> None:
     r = assess("ns1", parse_version("NetScaler NS14.1: Build 73.37.nc"), GW, DATA, TODAY)
-    assert r.actionable == []
+    assert {x.advisory.bulletin for x in r.actionable} == {"CTX697305", "CTX697390"}
     assert by_id(r)["CVE-2023-3519"].status is Status.NOT_AFFECTED
     assert by_id(r)["CVE-2025-5777"].status is Status.FIXED
     assert by_id(r)["CVE-2026-88779"].status is Status.VULNERABLE_NOT_EXPOSED
@@ -107,12 +107,12 @@ def test_88771_fixed_other_trains_with_saml_idp_are_actionable(raw: str,
 @pytest.mark.parametrize(
     ("raw", "override"),
     [
-        ("NetScaler NS14.1: Build 73.46.nc", None),
-        ("NetScaler NS13.1: Build 64.29.nc", None),
-        ("NetScaler NS13.1-FIPS: Build 37.283.nc", None),
-        ("NetScaler NS13.1: Build 37.283.nc", "ndcpp"),
-        ("NetScaler NS14.1-FIPS: Build 73.46.nc", None),
-        ("NetScaler NS14.1: Build 73.46.nc", "fips"),
+        ("NetScaler NS14.1: Build 73.64.nc", None),
+        ("NetScaler NS13.1: Build 64.43.nc", None),
+        ("NetScaler NS13.1-FIPS: Build 37.296.nc", None),
+        ("NetScaler NS13.1: Build 37.296.nc", "ndcpp"),
+        ("NetScaler NS14.1-FIPS: Build 73.64.nc", None),
+        ("NetScaler NS14.1: Build 73.64.nc", "fips"),
     ],
 )
 @pytest.mark.parametrize("features", [GW, SAML_IDP], ids=["gateway", "saml-idp"])
@@ -124,7 +124,61 @@ def test_latest_fixed_builds_are_clean(raw: str, override: str | None,
     assert r.worst in (Status.FIXED, Status.NOT_AFFECTED, Status.VULNERABLE_NOT_EXPOSED)
 
 
-@pytest.mark.parametrize("build", ["66.68", "72.61", "73.46"])
+NOVEMBER = {"CVE-2026-120868", "CVE-2026-107412", "CVE-2026-120864", "CVE-2026-107413",
+            "CVE-2026-120863"}
+DECEMBER = {"CVE-2026-141111", "CVE-2026-141112", "CVE-2026-141120", "CVE-2026-141121"}
+
+
+@pytest.mark.parametrize(
+    ("train", "before_november", "november", "before_december", "december"),
+    [
+        ("14.1", "73.56", "73.57", "73.63", "73.64"),
+        ("14.1-FIPS", "73.57", "73.58", "73.63", "73.64"),
+        ("13.1", "64.38", "64.39", "64.42", "64.43"),
+        ("13.1-FIPS", "37.292", "37.293", "37.295", "37.296"),
+        ("13.1-NDcPP", "37.292", "37.293", "37.295", "37.296"),
+    ],
+)
+def test_november_and_december_bulletin_boundaries(train: str, before_november: str,
+                                                   november: str, before_december: str,
+                                                   december: str) -> None:
+    everything = DeviceFeatures(True, True, True, True, True)
+
+    def actionable(build: str) -> set[str]:
+        base, _, variant = train.partition("-")
+        v = parse_version(f"NetScaler NS{base}: Build {build}.nc", variant.lower() or None)
+        assert v.train == train.lower()
+        return {x.advisory.id for x in assess("ns1", v, everything, DATA, TODAY).actionable}
+
+    assert actionable(before_november) == NOVEMBER | DECEMBER
+    assert actionable(november) == DECEMBER
+    assert actionable(before_december) == DECEMBER
+    assert actionable(december) == set()
+
+
+def test_previous_minimum_safe_build_is_vulnerable_without_any_feature() -> None:
+    # 14.1-73.46 was the minimum safe build before the two bulletins; both have a CVE that
+    # needs no configuration, so no combination of features makes that build safe.
+    r = assess("lb", parse_version("NetScaler NS14.1: Build 73.46.nc"), LB_ONLY, DATA, TODAY)
+    res = by_id(r)
+    assert r.worst is Status.VULNERABLE
+    for cve in ("CVE-2026-120868", "CVE-2026-120863", "CVE-2026-141112", "CVE-2026-141120",
+                "CVE-2026-141121"):
+        assert res[cve].status is Status.VULNERABLE, cve
+    for cve in ("CVE-2026-107412", "CVE-2026-120864", "CVE-2026-107413", "CVE-2026-141111"):
+        assert res[cve].status is Status.VULNERABLE_NOT_EXPOSED, cve
+
+
+def test_120864_also_applies_to_hdx_content_routing_without_a_gateway() -> None:
+    hdx = DeviceFeatures(gateway_or_aaa=False, saml_idp=False, saml=False, ipv6_lb=False,
+                         hdx_content_routing=True)
+    res = by_id(assess("cr", parse_version("NetScaler NS14.1: Build 73.46.nc"), hdx, DATA,
+                       TODAY))
+    assert res["CVE-2026-120864"].status is Status.VULNERABLE
+    assert res["CVE-2026-107412"].status is Status.VULNERABLE_NOT_EXPOSED
+
+
+@pytest.mark.parametrize("build", ["66.68", "72.61", "73.46", "73.64"])
 def test_14_1_fips_builds_have_no_unknown_advisories(build: str) -> None:
     # 66.68 is the earliest 14.1-FIPS build, above every 14.1 fix the older bulletins name.
     r = assess("f", parse_version(f"NetScaler NS14.1-FIPS: Build {build}.nc"), GW, DATA, TODAY)
@@ -246,22 +300,22 @@ def test_unlisted_train_is_unknown() -> None:
 
 def test_stale_data_warning() -> None:
     r = assess("x", parse_version("NetScaler NS14.1: Build 73.37.nc"), GW, DATA,
-               date(2027, 1, 1))
+               TODAY + timedelta(days=31))
     assert any("days old" in w for w in r.warnings)
 
 
 def test_min_safe_build() -> None:
-    assert DATA.min_safe_build("14.1") == Build.parse("73.46")
-    assert DATA.min_safe_build("14.1-fips") == Build.parse("73.46")
-    assert DATA.min_safe_build("13.1") == Build.parse("64.29")
-    assert DATA.min_safe_build("13.1-fips") == Build.parse("37.283")
-    assert DATA.min_safe_build("13.1-ndcpp") == Build.parse("37.283")
+    assert DATA.min_safe_build("14.1") == Build.parse("73.64")
+    assert DATA.min_safe_build("14.1-fips") == Build.parse("73.64")
+    assert DATA.min_safe_build("13.1") == Build.parse("64.43")
+    assert DATA.min_safe_build("13.1-fips") == Build.parse("37.296")
+    assert DATA.min_safe_build("13.1-ndcpp") == Build.parse("37.296")
 
 
 def test_packaged_data_is_consistent() -> None:
     ids = [a.id for a in DATA.advisories]
     assert len(ids) == len(set(ids))
-    assert DATA.data_version >= date(2026, 10, 13)
+    assert DATA.data_version >= date(2026, 12, 29)
     for a in DATA.advisories:
         assert a.bulletin.startswith("CTX"), a.id
         Severity.parse(a.severity)
@@ -337,10 +391,13 @@ def test_design_exposure_table_matches_the_advisory_data() -> None:
     gates = {"Gateway/AAA": ("gateway_or_aaa",), "SAML IdP": ("saml_idp",),
              "SAML SP or IdP": ("saml",), "Gateway/AAA or SAML": ("gateway_or_aaa", "saml"),
              "Gateway/AAA, IPv6 LB, HDX CR": ("gateway_or_aaa", "ipv6_lb", "hdx_content_routing"),
-             "default config / DTLS": ()}
+             "Gateway/AAA or HDX CR": ("gateway_or_aaa", "hdx_content_routing"),
+             "default config / DTLS": (), "default config": (), "management access": (),
+             "LB/CS/ADNS (not detected)": ()}
     advisories = {a.id: a for a in DATA.advisories}
-    assert {"2026-8451", "2026-8452", "2026-19490", "2026-88779",
-            "2026-107406"} <= {row[0] for row in rows}
+    listed = {f"CVE-{row[0].split('/')[0]}" for row in rows}
+    assert {"CVE-2026-8451", "CVE-2026-8452", "CVE-2026-19490", "CVE-2026-88779",
+            "CVE-2026-107406"} | NOVEMBER | DECEMBER <= listed
     for cve, bulletin, build_14, build_13, build_fips, gate in rows:
         advisory = advisories[f"CVE-{cve.split('/')[0]}"]
         assert bulletin == advisory.bulletin, cve

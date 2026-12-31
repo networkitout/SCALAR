@@ -671,7 +671,7 @@ async def test_exposure_loop_reports_lifecycle_and_posture(setup) -> None:  # ty
     assert any(f.rule_id.startswith("exposure-CVE-") for f in sink.sent)
     posture = svc.status()["devices"]["ns-gw-01"]["exposure"]["posture"]
     assert posture["lifecycle"] == "end_of_maintenance" and posture["worst"] == "vulnerable"
-    assert posture["min_safe_build"] == "64.29" and posture["actionable"]
+    assert posture["min_safe_build"] == "64.43" and posture["actionable"]
     assert (posture["train"], posture["version"]) == ("13.1", "13.1 58.21")
 
 
