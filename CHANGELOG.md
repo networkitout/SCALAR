@@ -10,7 +10,8 @@ after upgrading. The bulletins' other CVEs, mostly for features SCALAR does not 
 comments in `cve_builds.yaml`.
 
 **Dependencies.** `requirements.lock` is regenerated to match the minimum versions in
-`pyproject.toml` (psycopg 3.3.10 or later).
+`pyproject.toml` (psycopg 3.3.10, sqlalchemy 2.1.10, typer 0.30.1 and uvicorn 0.58.0, or
+later).
 
 **Documentation.** The README now starts with installation: a table to choose between the
 native, Docker and Docker Desktop installs, a shared "What goes in config.yaml" guide, and
