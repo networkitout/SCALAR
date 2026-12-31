@@ -1,5 +1,6 @@
 import asyncio
 import json
+import ssl
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -119,6 +120,23 @@ async def test_webhook_slack_and_generic() -> None:
     await WebhookNotifier(WebhookSink(url="https://hooks.example/y"), transport=t).send(finding())
     assert "text" in json.loads(seen[0].content)
     assert json.loads(seen[1].content)["event"]["id"] == "k1"
+
+
+async def test_webhook_verifies_with_the_system_trust_store(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    system = ssl.create_default_context()
+    seen: list[object] = []
+    client = httpx.AsyncClient
+
+    def capture(**kwargs):  # type: ignore[no-untyped-def]
+        seen.append(kwargs["verify"])
+        return client(**kwargs)
+
+    monkeypatch.setattr("scalar.notify.sinks.ssl.create_default_context", lambda: system)
+    monkeypatch.setattr("scalar.notify.sinks.httpx.AsyncClient", capture)
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200))
+    await WebhookNotifier(WebhookSink(url="https://hooks.example/x"), transport=transport).send(
+        finding())
+    assert seen == [system] and system.verify_mode is ssl.CERT_REQUIRED
 
 
 async def test_siem_tcp_delivery_and_reconnect() -> None:

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+**Installer.** `deploy/install.sh` stopped on a fresh Ubuntu 24.04 with "postgresql-16 is not
+available", although it was: the check broke when `grep` found its match before `apt-cache` had
+finished. The database check of `--verify-only` had the same flaw.
+
+**Webhooks and internal CAs.** Webhook certificates are now checked against the server's trust
+store, like SMTP and the SIEM, so an endpoint signed by a CA you installed with
+`update-ca-certificates` works.
+
 **Advisory data (2026-12-29).** The CVE table now covers Citrix bulletins CTX697305
 (November 12) and CTX697390 (December 10). Minimum safe builds are now 14.1-73.64,
 13.1-64.43 and 13.1-FIPS/NDcPP 37.296. Both bulletins include flaws that need no special

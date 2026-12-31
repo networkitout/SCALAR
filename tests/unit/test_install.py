@@ -54,6 +54,13 @@ def test_appliance_egress_rejects_scoped_addresses(tmp_path: Path, address: str)
     assert not path.exists()
 
 
+def test_installer_does_not_pipe_into_an_early_exiting_grep() -> None:
+    # With pipefail, `cmd | grep -q` fails on a match when cmd gets SIGPIPE.
+    code = [line for line in INSTALLER.read_text().splitlines() if not line.lstrip().startswith("#")]
+    assert "set -euo pipefail" in code
+    assert not [line for line in code if "| grep -q" in line]
+
+
 @pytest.mark.linux
 def test_installer_syntax() -> None:
     subprocess.run(["bash", "-n", str(INSTALLER)], check=True)
