@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 import ssl
-import tempfile
 import time
 import uuid
 from collections import deque
@@ -47,7 +46,6 @@ from scalar.redact import registry
 from scalar.rsyslog import nftables_conf, rsyslog_conf
 from scalar.runtime import Runtime
 from scalar.secrets.base import Credential, CredentialError
-from scalar.secrets.escrow import make_backup, restore_backup
 from scalar.secrets.vault import atomic_write
 from scalar.store.archive import RawArchive
 from scalar.store.database import Database
@@ -108,8 +106,6 @@ ADMIN_ACTIONS = frozenset(
         "credentials.test",
         "audit.list",
         "vault.status",
-        "vault.backup",
-        "vault.restore",
         "monitor.pause",
         "monitor.resume",
         "database.initialize",
@@ -212,15 +208,6 @@ class ArchiveOperation(DeviceOperation):
     query: str = Field(default="", max_length=200)
     limit: int = Field(default=100, ge=1, le=1000)
     expected_head: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
-
-
-class BackupOperation(Parameters):
-    passphrase: SecretStr = Field(min_length=16, max_length=256)
-
-
-class RestoreOperation(BackupOperation):
-    backup: str = Field(max_length=3 * 1024 * 1024)
-    confirmation: Literal["RESTORE"]
 
 
 class SnippetsOperation(DeviceOperation):
@@ -778,26 +765,6 @@ class Administration:
                 raise ControlError("No notification channels are configured", 409)
             await asyncio.to_thread(self.database.save_finding, finding, targets)
             return {"queued": targets}
-        if action == "vault.backup":
-            parameters = BackupOperation.model_validate(values)
-            passphrase = parameters.passphrase.get_secret_value()
-            registry.register(passphrase)
-            payload = await asyncio.to_thread(
-                make_backup, self.rt.provider.vault, self.rt.provider.key, passphrase
-            )
-            return {
-                "filename": "scalar-vault-backup.json",
-                "content_base64": base64.b64encode(payload).decode(),
-            }
-        if action == "vault.restore":
-            parameters = RestoreOperation.model_validate(values)
-            if "monitor.pause" not in self.callbacks:
-                raise ControlError(
-                    "Restore requires the running daemon's maintenance controls", 409
-                )
-            await self.callbacks["monitor.pause"]()
-            await asyncio.to_thread(self._restore, parameters)
-            return {"restored": True, "monitoring": "paused", "host_key_preserved": True}
         raise ControlError("Operation is unavailable in this daemon", 501)
 
     def _targets(self, finding: Finding) -> list[str]:
@@ -899,21 +866,6 @@ class Administration:
                 "running_bytes": len(running),
                 "saved_bytes": len(saved),
             }
-
-    def _restore(self, parameters: RestoreOperation) -> None:
-        passphrase = parameters.passphrase.get_secret_value()
-        registry.register(passphrase)
-        raw = base64.b64decode(parameters.backup, validate=True)
-        with tempfile.TemporaryDirectory(dir=self.rt.cfg.paths.state_dir) as directory:
-            imported, _key = restore_backup(raw, passphrase, Path(directory) / "vault")
-            required = [ref[6:] for ref in self._credential_users() if ref.startswith("local:")]
-            missing = [name for name in required if name not in imported]
-            if missing:
-                raise ControlError(
-                    "Backup is missing referenced credentials: " + ", ".join(missing), 409
-                )
-            restored = imported.rekey(self.rt.provider.key)
-            atomic_write(self.rt.cfg.paths.vault, restored.to_bytes(), backup=True)
 
     @property
     def hunt_rules(self) -> HuntRuleStore:

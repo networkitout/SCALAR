@@ -669,8 +669,8 @@ const AdminUI = (() => {
       root.append(element("div", { class: "settings-fields" }, [target.wrapper, days.wrapper, query.wrapper, anchor.wrapper]), element("div", { class: "operation-actions" }, [primary("Search archive", "search", () => operation("Archive search", "archive.search", { device: target.value(), days: Number(days.value()), query: query.value() }), disabled), primary("Verify integrity", "shield-check", () => operation("Archive verification", "archive.verify", { device: target.value(), days: Number(days.value()), expected_head: anchor.value() || undefined }), disabled)]));
     } else if (operationsTab === "vault") {
       const status = await call("vault.status");
-      root.append(definitions([["Credential entries", status.entries], ["Key identifier", status.key_id], ["Previous vault copy", status.backup_available ? "Available" : "Not available"]]), element("div", { class: "operation-actions" }, [primary("Download encrypted backup", "download", backupVault, disabled), primary("Restore encrypted backup", "upload", restoreVault, disabled)]));
-      root.append(section("Host key maintenance", [element("pre", { class: "config-code", text: "sudo systemctl stop scalar\nsudo scalar vault rekey /root/new-escrow.json\nsudo systemctl start scalar" })]));
+      root.append(definitions([["Credential entries", status.entries], ["Key identifier", status.key_id], ["Previous vault copy", status.backup_available ? "Available" : "Not available"]]));
+      root.append(section("Host maintenance", [notice("Backup, restore and rekey run on the server only. A backup holds every stored password, so a dashboard login must not be enough to take one."), element("pre", { class: "config-code", text: "sudo scalar vault backup /root/scalar-vault.bak\n\nsudo systemctl stop scalar\nsudo scalar vault rekey /root/new-escrow.json\nsudo systemctl start scalar" })]));
     } else if (operationsTab === "setup") {
       const server = field("Monitor server IP", "text", "", { required: true });
       root.append(element("div", { class: "settings-fields" }, [target.wrapper, server.wrapper]), element("div", { class: "operation-actions" }, [primary("Appliance commands", "file-code", async () => { try { showResult("Appliance setup commands", (await call("setup.snippets", { device: target.value(), server_ip: server.value() })).content); } catch (error) { toast(error.message); } }, disabled), primary("Rsyslog configuration", "file-output", async () => { try { download("60-scalar.conf", (await call("setup.rsyslog")).content); } catch (error) { toast(error.message); } }, disabled), primary("Firewall rules", "shield", async () => { try { download("scalar.nft", (await call("setup.firewall")).content); } catch (error) { toast(error.message); } }, disabled)]));
@@ -701,30 +701,6 @@ const AdminUI = (() => {
         toast(result.setup_error || "TLS pin saved and active");
       });
     } catch (error) { showResult("TLS inspection failed", error.message); }
-  }
-
-  function backupVault() {
-    const passphrase = field("Backup passphrase", "password", "", { required: true, minLength: 16, maxLength: 256 });
-    const repeat = field("Confirm passphrase", "password", "", { required: true, minLength: 16, maxLength: 256 });
-    dialog("Encrypted vault backup", [passphrase.wrapper, repeat.wrapper], "Download backup", async () => {
-      if (passphrase.value() !== repeat.value()) throw new Error("Passphrases do not match");
-      const result = await call("vault.backup", { passphrase: passphrase.value() });
-      download(result.filename, atob(result.content_base64)); passphrase.input.value = ""; repeat.input.value = ""; toast("Encrypted backup downloaded");
-    });
-  }
-
-  function restoreVault() {
-    const backup = field("Encrypted backup file", "file", "", { required: true, accept: ".json" });
-    const password = field("Backup passphrase", "password", "", { required: true, minLength: 16, maxLength: 256 });
-    const confirmation = field("Type RESTORE to confirm", "text", "", { required: true, pattern: "RESTORE" });
-    dialog("Restore credential vault", [notice("Monitoring will pause. Existing credentials will be replaced; the current host encryption key is retained."), backup.wrapper, password.wrapper, confirmation.wrapper], "Restore vault", async () => {
-      const file = backup.input.files[0];
-      if (!file || file.size > 2 * 1024 * 1024) throw new Error("Backup must be smaller than 2 MB");
-      const bytes = new Uint8Array(await file.arrayBuffer()); let encoded = "";
-      for (let start = 0; start < bytes.length; start += 8192) encoded += String.fromCharCode(...bytes.slice(start, start + 8192));
-      await call("vault.restore", { backup: btoa(encoded), passphrase: password.value(), confirmation: confirmation.value() });
-      password.input.value = ""; toast("Vault restored. Monitoring remains paused."); operationsTab = "monitor"; loadView();
-    }, { danger: true });
   }
 
   function openSettings(tab = "devices", device = null) { settingsTab = tab; settingsDevice = device; if (state.view === "settings") loadView(); else navigate("settings"); }

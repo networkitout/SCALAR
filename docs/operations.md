@@ -449,10 +449,16 @@ while either saved or active configuration references an entry, including SMTP a
 Credential tests share the daemon's lockout guard. Verify a TLS fingerprint independently
 before confirming a pin inspection result, then apply the saved settings.
 
-**Vault restore:** upload only a trusted encrypted SCALAR backup. Restore pauses collection,
-verifies entries, and re-encrypts under the existing host key; it does not replace the
-systemd-sealed master key. A `.bak` copy is retained. Review/test credentials and resume
-explicitly. Initial bootstrap and master-key rekey remain host-level maintenance tasks.
+**Vault backup and restore** run on the server only (`scalar vault backup|restore`), never from
+the dashboard: a backup contains every stored password, readable with a passphrase the person
+who takes it chooses. To restore on a server that already has a vault, move the old one away:
+
+```bash
+sudo systemctl stop scalar
+sudo mv /var/lib/scalar/vault /var/lib/scalar/vault.old
+sudo scalar vault restore /root/vault.bak
+sudo systemctl start scalar      # then test the credentials and delete vault.old
+```
 
 **Pause:** scheduled config/exposure/syslog/HA work pauses. Administration, status reporting,
 retention housekeeping and queued delivery remain up. In-flight work may finish; direct

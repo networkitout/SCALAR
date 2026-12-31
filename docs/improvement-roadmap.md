@@ -103,6 +103,7 @@ Each item is high impact and roughly M effort. The order is the recommended buil
    - narrow the printed `scalar_ro` policy so `show system file` covers only `/var/log`;
    - have the daemon verify its own account's bindings.
    - *(sec-web-daemon-privsep-nominal, sec-monitor-tamper-not-alerted, sec-nitro-account-overbroad-unverified)*
+   - **Status: partly done.** `vault.backup`/`vault.restore` are gone from the web and the control socket. The other items are open.
 8. **HA secondaries send no management logs.** NetScaler does not export management logs (shell, access, auth) from HA secondaries over TCP by default, and the printed snippet uses TCP. Add a posture check that the `auditsyslogaction` pointing here includes SHELL and ACCESS for this firmware, partition and HA role. Also add a scheduled read-only NITRO log pull from secondaries to reconcile against syslog, which also catches logs wiped on the box. *(gap-collect-nitro-log-pull-reconciliation, logdet-per-source-coverage-blindness)*
 
 ## Tier 2: strengthen detection and triage
